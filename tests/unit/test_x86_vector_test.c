@@ -1,6 +1,8 @@
+/* Modified by NeverD contributors, 2026-12-31:
+ * write vector inputs in register order. */
 /* Original vector-test regression, NeverD contributors, 2026-12-21.
  * Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_x86_lanes.h"
 
 #define UC_X86_VTEST_VALUE(Name, Value) static const uint64_t Name = Value;
 #define UC_X86_VTEST_INPUT(Name, ...)                                          \
@@ -36,8 +38,8 @@ static void run_cases(uint64_t Limit) {
     OK(uc_open(UC_ARCH_X86, UC_MODE_64, &UC));
     OK(uc_mem_map(UC, Code, PageBytes, UC_PROT_ALL));
     OK(uc_mem_write(UC, Code, Case->Bytes, Case->Size));
-    OK(uc_reg_write(UC, UC_X86_REG_YMM0, First));
-    OK(uc_reg_write(UC, UC_X86_REG_YMM1, Second));
+    OK(WRITE_VECTOR(UC, UC_X86_REG_YMM0, First));
+    OK(WRITE_VECTOR(UC, UC_X86_REG_YMM1, Second));
     OK(uc_reg_write(UC, UC_X86_REG_RFLAGS, &Flags));
     uc_assert_err((Case->Accepted ? UC_ERR_OK : UC_ERR_INSN_INVALID),
                   uc_emu_start(UC, Code, Code + Case->Size, Limit, 0));

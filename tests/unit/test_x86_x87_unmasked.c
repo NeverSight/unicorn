@@ -1,6 +1,8 @@
+/* Modified by NeverD contributors, 2026-12-31:
+ * encode memory fields separately from register fields. */
 /* Original unmasked x87 exception regression, NeverD contributors,
  * 2026-12-21. Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_x86_lanes.h"
 #include <string.h>
 
 /* With IE, ZE or DE unmasked the processor stops before the result: it
@@ -121,7 +123,7 @@ static void UnmaskedExceptions(void)
         TEST_MSG("st1 %04x %016llx, expected %04x %016llx", Exponent,
                  (unsigned long long)Significand, Case->Exponent1After,
                  (unsigned long long)Case->Significand1After);
-        OK(uc_mem_read(UC, DataPage, &Data, sizeof(Data)));
+        OK(READ_VALUES(UC, DataPage, &Data, sizeof(Data)));
         TEST_CHECK(Data == Case->DataAfter);
         TEST_MSG("data %016llx, expected %016llx", (unsigned long long)Data,
                  (unsigned long long)Case->DataAfter);
@@ -151,10 +153,10 @@ static void UnmaskInsideBlock(void)
     uint8_t Top[10];
     uc_engine *UC = NULL;
 
-    memcpy(Image, &UnmaskIE, sizeof(UnmaskIE));
-    memcpy(Image + 8, &SignalingNaN, sizeof(SignalingNaN));
-    memcpy(Image + 16, &One, sizeof(One));
-    memcpy(Image + 24, &MaskAll, sizeof(MaskAll));
+    store_x86_le(Image, sizeof(UnmaskIE), UnmaskIE);
+    store_x86_le(Image + 8, sizeof(SignalingNaN), SignalingNaN);
+    store_x86_le(Image + 16, sizeof(One), One);
+    store_x86_le(Image + 24, sizeof(MaskAll), MaskAll);
     OK(uc_open(UC_ARCH_X86, UC_MODE_64, &UC));
     OK(uc_mem_map(UC, CodeBase, 0x1000, UC_PROT_ALL));
     OK(uc_mem_map(UC, Data, 0x1000, UC_PROT_READ | UC_PROT_WRITE));

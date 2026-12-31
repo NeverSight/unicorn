@@ -1,6 +1,8 @@
+/* Modified by NeverD contributors, 2026-12-31:
+ * pack YMM words, XMM lanes and guest memory in their API formats. */
 /* Original SIMD floating-point exception regression, NeverD contributors,
  * 2026-12-21. Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_x86_lanes.h"
 #include <string.h>
 
 /* With an exception unmasked in MXCSR, an SSE or AVX instruction that
@@ -77,12 +79,14 @@ static void on_interrupt(uc_engine *UC, uint32_t Vector, void *Data)
     OK(uc_emu_stop(UC));
 }
 
-static void default_ymm(int Index, uint8_t Bytes[32])
+static void default_ymm(int Index, uint64_t Words[4])
 {
-    for (int K = 0; K < 8; K++) {
-        uint32_t Lane = 0x11111111u * (uint32_t)((Index + K) % 15 + 1);
+    for (int K = 0; K < 4; K++) {
+        int First = Index + 2 * K;
+        uint32_t Low = 0x11111111u * (uint32_t)(First % 15 + 1);
+        uint32_t High = 0x11111111u * (uint32_t)((First + 1) % 15 + 1);
 
-        memcpy(Bytes + 4 * K, &Lane, 4);
+        Words[K] = (uint64_t)High << 32 | Low;
     }
 }
 
@@ -114,7 +118,8 @@ static void RecordedCases(void)
 {
     for (size_t I = 0; I < sizeof(Cases) / sizeof(Cases[0]); ++I) {
         const SimdCase *Case = &Cases[I];
-        uint8_t Expected[16][32], Ymm[32], Fill[16], Data[16];
+        uint64_t Expected[16][4], Ymm[4], Data[2];
+        uint8_t Fill[16];
         uint64_t Value, Rip = 0, Rflags = Case->Rflags;
         uint32_t Mxcsr = Case->Mxcsr;
         Interrupts Seen = {0};
@@ -210,7 +215,7 @@ static void RecordedCases(void)
                    (Case->RflagsAfter & ArithmeticFlags));
         TEST_MSG("rflags %llx, expected %x", (unsigned long long)Rflags,
                  Case->RflagsAfter);
-        OK(uc_mem_read(UC, Stored, Data, sizeof(Data)));
+        OK(READ_VALUES(UC, Stored, Data, sizeof(Data)));
         TEST_CHECK(memcmp(Data, Case->Stored, sizeof(Data)) == 0);
         TEST_MSG("the stored bytes differ");
         if (Case->Mmx != 0xff) {
@@ -273,11 +278,11 @@ static void InvalidOpcodeWithoutOsxmmexcpt(void)
     Cr4 &= ~(UINT64_C(1) << 10);
     OK(uc_reg_write(UC, UC_X86_REG_CR4, &Cr4));
     OK(uc_reg_write(UC, UC_X86_REG_MXCSR, &Mxcsr));
-    OK(uc_reg_write(UC, UC_X86_REG_XMM0, SignalingNaN));
-    OK(uc_reg_write(UC, UC_X86_REG_XMM1, Ones));
+    OK(WRITE_VECTOR(UC, UC_X86_REG_XMM0, SignalingNaN));
+    OK(WRITE_VECTOR(UC, UC_X86_REG_XMM1, Ones));
     uc_assert_err(UC_ERR_INSN_INVALID,
                   uc_emu_start(UC, Insn, Insn + sizeof(Code), 0, 0));
-    OK(uc_reg_read(UC, UC_X86_REG_XMM0, Xmm0));
+    OK(READ_VECTOR(UC, UC_X86_REG_XMM0, Xmm0));
     TEST_CHECK(memcmp(Xmm0, SignalingNaN, sizeof(Xmm0)) == 0);
     OK(uc_close(UC));
 }
@@ -297,17 +302,17 @@ static void MasksTakeEffectAtOnce(void)
     Interrupts Seen = {0};
     uc_hook Hook;
 
-    OK(uc_mem_write(UC, DataPage, Controls, sizeof(Controls)));
+    OK(WRITE_VALUES(UC, DataPage, Controls, sizeof(Controls)));
     OK(uc_reg_write(UC, UC_X86_REG_RBX, &Rbx));
     OK(uc_reg_write(UC, UC_X86_REG_MXCSR, &Mxcsr));
-    OK(uc_reg_write(UC, UC_X86_REG_XMM0, SignalingNaN));
-    OK(uc_reg_write(UC, UC_X86_REG_XMM1, Ones));
-    OK(uc_reg_write(UC, UC_X86_REG_XMM2, SignalingNaN));
+    OK(WRITE_VECTOR(UC, UC_X86_REG_XMM0, SignalingNaN));
+    OK(WRITE_VECTOR(UC, UC_X86_REG_XMM1, Ones));
+    OK(WRITE_VECTOR(UC, UC_X86_REG_XMM2, SignalingNaN));
     OK(uc_hook_add(UC, &Hook, UC_HOOK_INTR, on_interrupt, &Seen, 1, 0));
     OK(uc_emu_start(UC, Insn, Insn + sizeof(Code), 0, 0));
     OK(uc_reg_read(UC, UC_X86_REG_RIP, &Rip));
     OK(uc_reg_read(UC, UC_X86_REG_MXCSR, &Mxcsr));
-    OK(uc_reg_read(UC, UC_X86_REG_XMM0, Xmm));
+    OK(READ_VECTOR(UC, UC_X86_REG_XMM0, Xmm));
     TEST_CHECK(Seen.Count == 1 && Seen.Vector == 19 && Rip == Insn + 3);
     TEST_CHECK(Mxcsr == 0x1f01);
     TEST_CHECK(memcmp(Xmm, SignalingNaN, sizeof(Xmm)) == 0);
@@ -315,13 +320,13 @@ static void MasksTakeEffectAtOnce(void)
     /* Masked again by the second LDMXCSR, the second ADDPS completes. */
     Seen.Count = 0;
     OK(uc_emu_start(UC, Insn + 6, Insn + sizeof(Code), 0, 0));
-    OK(uc_reg_read(UC, UC_X86_REG_XMM2, Xmm));
+    OK(READ_VECTOR(UC, UC_X86_REG_XMM2, Xmm));
     TEST_CHECK(Seen.Count == 0 && Xmm[0] == 0x7fc00001);
 
     /* A mask written between runs applies to code already translated. */
     Mxcsr = 0x1f00;
     OK(uc_reg_write(UC, UC_X86_REG_MXCSR, &Mxcsr));
-    OK(uc_reg_write(UC, UC_X86_REG_XMM2, SignalingNaN));
+    OK(WRITE_VECTOR(UC, UC_X86_REG_XMM2, SignalingNaN));
     OK(uc_emu_start(UC, Insn + 10, Insn + sizeof(Code), 0, 0));
     OK(uc_reg_read(UC, UC_X86_REG_RIP, &Rip));
     TEST_CHECK(Seen.Count == 1 && Seen.Vector == 19 && Rip == Insn + 10);
@@ -357,10 +362,10 @@ static void EvexKeepsEarlierFlags(void)
     uint32_t Mxcsr = 0x1f80;
 
     OK(uc_reg_write(UC, UC_X86_REG_MXCSR, &Mxcsr));
-    OK(uc_reg_write(UC, UC_X86_REG_XMM3, Ones));
-    OK(uc_reg_write(UC, UC_X86_REG_XMM4, Thirds));
-    OK(uc_reg_write(UC, UC_X86_REG_XMM1, SignalingNaN));
-    OK(uc_reg_write(UC, UC_X86_REG_XMM2, Ones));
+    OK(WRITE_VECTOR(UC, UC_X86_REG_XMM3, Ones));
+    OK(WRITE_VECTOR(UC, UC_X86_REG_XMM4, Thirds));
+    OK(WRITE_VECTOR(UC, UC_X86_REG_XMM1, SignalingNaN));
+    OK(WRITE_VECTOR(UC, UC_X86_REG_XMM2, Ones));
     OK(uc_emu_start(UC, Insn, Insn + sizeof(Code), 0, 0));
     OK(uc_reg_read(UC, UC_X86_REG_MXCSR, &Mxcsr));
     TEST_CHECK(Mxcsr == 0x1fa1);
@@ -383,8 +388,8 @@ static void EvexExceptionInsideBlock(void)
     uc_hook Hook;
 
     OK(uc_reg_write(UC, UC_X86_REG_MXCSR, &Mxcsr));
-    OK(uc_reg_write(UC, UC_X86_REG_XMM1, SignalingNaN));
-    OK(uc_reg_write(UC, UC_X86_REG_XMM2, Ones));
+    OK(WRITE_VECTOR(UC, UC_X86_REG_XMM1, SignalingNaN));
+    OK(WRITE_VECTOR(UC, UC_X86_REG_XMM2, Ones));
     OK(uc_reg_write(UC, UC_X86_REG_RAX, &Rax));
     OK(uc_hook_add(UC, &Hook, UC_HOOK_INTR, on_interrupt, &Seen, 1, 0));
     OK(uc_emu_start(UC, Insn, Insn + sizeof(Code), 0, 0));

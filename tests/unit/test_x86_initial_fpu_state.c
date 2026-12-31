@@ -1,6 +1,9 @@
+/* Modified by NeverD contributors, 2026-12-31:
+ * size the address register and read the integer in guest order. */
 /* Original initial floating-point state regression, NeverD contributors,
  * 2026-12-21. Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_x86_lanes.h"
+#include "test_word.h"
 
 #define UC_X86_INITIAL_FPU_VALUE(Name, Value)                                  \
     static const uint64_t Name = Value;
@@ -45,7 +48,6 @@ static void StackUsableWithoutInit(void)
                                     0xde, 0xc1, 0xdb, 0x1b};
     for (size_t I = 0; I < sizeof(Modes) / sizeof(Modes[0]); ++I) {
         uc_engine *UC = NULL;
-        uint64_t BX = Data;
         uint32_t Value = 0;
         uint16_t FPSW = 0xffff, FPTAG = 0;
         TEST_CASE(Modes[I] == UC_MODE_32 ? "32" : "64");
@@ -53,10 +55,10 @@ static void StackUsableWithoutInit(void)
         OK(uc_mem_map(UC, Code, PageBytes, UC_PROT_ALL));
         OK(uc_mem_map(UC, Data, PageBytes, UC_PROT_READ | UC_PROT_WRITE));
         OK(uc_mem_write(UC, Code, Bytes, sizeof(Bytes)));
-        OK(uc_reg_write(
-            UC, Modes[I] == UC_MODE_32 ? UC_X86_REG_EBX : UC_X86_REG_RBX, &BX));
+        write_word(UC, Modes[I] == UC_MODE_32 ? UC_X86_REG_EBX : UC_X86_REG_RBX,
+                   Data, Modes[I] == UC_MODE_64);
         OK(uc_emu_start(UC, Code, Code + sizeof(Bytes), 0, 0));
-        OK(uc_mem_read(UC, Data, &Value, sizeof(Value)));
+        OK(READ_VALUES(UC, Data, &Value, sizeof(Value)));
         OK(uc_reg_read(UC, UC_X86_REG_FPSW, &FPSW));
         OK(uc_reg_read(UC, UC_X86_REG_FPTAG, &FPTAG));
         TEST_CHECK(Value == Sum);

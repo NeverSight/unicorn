@@ -1,4 +1,6 @@
-#include "unicorn_test.h"
+/* Modified by NeverD contributors, 2026-12-31:
+ * encode vector elements, memory operands and the displacement for x86. */
+#include "test_x86_lanes.h"
 
 static const uint64_t code_start = UINT64_C(0x1000);
 static const uint64_t code_size = UINT64_C(0x2000);
@@ -53,16 +55,13 @@ static void record_interrupt(uc_engine *uc, uint32_t intno, void *user_data)
 static void set_element(uint8_t *bytes, size_t element, size_t element_bytes,
                         uint64_t value)
 {
-    memcpy(bytes + element * element_bytes, &value, element_bytes);
+    store_x86_le(bytes + element * element_bytes, element_bytes, value);
 }
 
 static uint64_t get_element(const uint8_t *bytes, size_t element,
                             size_t element_bytes)
 {
-    uint64_t value = 0;
-
-    memcpy(&value, bytes + element * element_bytes, element_bytes);
-    return value;
+    return load_x86_le(bytes + element * element_bytes, element_bytes);
 }
 
 static size_t encode_get(uint8_t code[10], const GetOp *op,
@@ -191,8 +190,8 @@ static bool run_shape_case(const GetOp *op, size_t vector_bytes, bool memory,
     }
 
     setup_x86(&uc, UC_MODE_64, code, code_length);
-    OK(uc_reg_write(uc, UC_X86_REG_ZMM31, initial));
-    OK(uc_reg_write(uc, UC_X86_REG_ZMM29, source1));
+    OK(WRITE_VECTOR(uc, UC_X86_REG_ZMM31, initial));
+    OK(WRITE_VECTOR(uc, UC_X86_REG_ZMM29, source1));
     OK(uc_reg_write(uc, UC_X86_REG_K7, &mask));
     OK(uc_reg_write(uc, UC_X86_REG_MXCSR, &mxcsr));
     if (memory) {
@@ -201,10 +200,10 @@ static bool run_shape_case(const GetOp *op, size_t vector_bytes, bool memory,
                         evex_b ? element_bytes : elements * element_bytes));
         OK(uc_reg_write(uc, UC_X86_REG_R13, &r13));
     } else {
-        OK(uc_reg_write(uc, UC_X86_REG_ZMM30, source2));
+        OK(WRITE_VECTOR(uc, UC_X86_REG_ZMM30, source2));
     }
     OK(uc_emu_start(uc, code_start, code_start + code_length, 0, 0));
-    OK(uc_reg_read(uc, UC_X86_REG_ZMM31, observed));
+    OK(READ_VECTOR(uc, UC_X86_REG_ZMM31, observed));
     OK(uc_reg_read(uc, UC_X86_REG_MXCSR, &mxcsr));
     TEST_CHECK_(memcmp(observed, expected, sizeof(expected)) == 0,
                 "%s %s VL%zu LL%u result mismatch", op->name,
@@ -285,12 +284,12 @@ static bool run_scalar_expected(const GetOp *op, uint64_t input,
     memset(expected + 16, 0, 48);
 
     setup_x86(&uc, UC_MODE_64, code, code_length);
-    OK(uc_reg_write(uc, UC_X86_REG_ZMM31, initial));
-    OK(uc_reg_write(uc, UC_X86_REG_ZMM29, source1));
-    OK(uc_reg_write(uc, UC_X86_REG_ZMM30, source2));
+    OK(WRITE_VECTOR(uc, UC_X86_REG_ZMM31, initial));
+    OK(WRITE_VECTOR(uc, UC_X86_REG_ZMM29, source1));
+    OK(WRITE_VECTOR(uc, UC_X86_REG_ZMM30, source2));
     OK(uc_reg_write(uc, UC_X86_REG_MXCSR, &mxcsr));
     OK(uc_emu_start(uc, code_start, code_start + code_length, 0, 0));
-    OK(uc_reg_read(uc, UC_X86_REG_ZMM31, observed));
+    OK(READ_VECTOR(uc, UC_X86_REG_ZMM31, observed));
     OK(uc_reg_read(uc, UC_X86_REG_MXCSR, &mxcsr));
     TEST_CHECK_(memcmp(observed, expected, sizeof(expected)) == 0,
                 "%s special result mismatch", op->name);
@@ -463,16 +462,16 @@ static void run_unmasked_exception(const GetOp *op, uint64_t input,
     memset(initial, 0xa5, sizeof(initial));
     set_element(source2, 0, element_bytes, input);
     setup_x86(&uc, UC_MODE_64, code, code_length);
-    OK(uc_reg_write(uc, UC_X86_REG_ZMM31, initial));
-    OK(uc_reg_write(uc, UC_X86_REG_ZMM29, source1));
-    OK(uc_reg_write(uc, UC_X86_REG_ZMM30, source2));
+    OK(WRITE_VECTOR(uc, UC_X86_REG_ZMM31, initial));
+    OK(WRITE_VECTOR(uc, UC_X86_REG_ZMM29, source1));
+    OK(WRITE_VECTOR(uc, UC_X86_REG_ZMM30, source2));
     OK(uc_reg_write(uc, UC_X86_REG_MXCSR, &mxcsr));
     OK(uc_reg_read(uc, UC_X86_REG_CR4, &cr4));
     cr4 |= UINT64_C(1) << 10;
     OK(uc_reg_write(uc, UC_X86_REG_CR4, &cr4));
     OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, record_interrupt, &record, 1, 0));
     OK(uc_emu_start(uc, code_start, code_start + code_length, 0, 0));
-    OK(uc_reg_read(uc, UC_X86_REG_ZMM31, observed));
+    OK(READ_VECTOR(uc, UC_X86_REG_ZMM31, observed));
     OK(uc_reg_read(uc, UC_X86_REG_MXCSR, &mxcsr));
     OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
     TEST_CHECK_(record.count == 1 && record.vector == 19,
@@ -519,13 +518,13 @@ static void test_x86_evex_vget_exceptions_and_masking(void)
         memset(expected + 16, 0, 48);
 
         setup_x86(&uc, UC_MODE_64, code, code_length);
-        OK(uc_reg_write(uc, UC_X86_REG_ZMM31, initial));
-        OK(uc_reg_write(uc, UC_X86_REG_ZMM29, source1));
-        OK(uc_reg_write(uc, UC_X86_REG_ZMM30, source2));
+        OK(WRITE_VECTOR(uc, UC_X86_REG_ZMM31, initial));
+        OK(WRITE_VECTOR(uc, UC_X86_REG_ZMM29, source1));
+        OK(WRITE_VECTOR(uc, UC_X86_REG_ZMM30, source2));
         OK(uc_reg_write(uc, UC_X86_REG_K7, &mask));
         OK(uc_reg_write(uc, UC_X86_REG_MXCSR, &mxcsr));
         OK(uc_emu_start(uc, code_start, code_start + code_length, 0, 0));
-        OK(uc_reg_read(uc, UC_X86_REG_ZMM31, observed));
+        OK(READ_VECTOR(uc, UC_X86_REG_ZMM31, observed));
         OK(uc_reg_read(uc, UC_X86_REG_MXCSR, &mxcsr));
         TEST_CHECK(memcmp(observed, expected, sizeof(expected)) == 0);
         TEST_CHECK(mxcsr == UINT32_C(0x1f80));
@@ -547,10 +546,10 @@ static void test_x86_evex_vget_exceptions_and_masking(void)
         set_element(source, 0, 4,
                     which ? UINT32_C(0xc0400000) : UINT32_C(0x7f812345));
         setup_x86(&uc, UC_MODE_64, code, code_length);
-        OK(uc_reg_write(uc, UC_X86_REG_ZMM30, source));
+        OK(WRITE_VECTOR(uc, UC_X86_REG_ZMM30, source));
         OK(uc_reg_write(uc, UC_X86_REG_MXCSR, &mxcsr));
         OK(uc_emu_start(uc, code_start, code_start + code_length, 0, 0));
-        OK(uc_reg_read(uc, UC_X86_REG_ZMM31, observed));
+        OK(READ_VECTOR(uc, UC_X86_REG_ZMM31, observed));
         OK(uc_reg_read(uc, UC_X86_REG_MXCSR, &mxcsr));
         TEST_CHECK(get_element(observed, 0, 4) ==
                    (which ? UINT32_C(0xffc00000) : UINT32_C(0x7fc12345)));
@@ -584,12 +583,12 @@ static void test_x86_evex_vget_fault_suppression(void)
                     which ? UINT32_C(0x3fc00000) : UINT32_C(0x40400000));
         setup_x86(&uc, UC_MODE_64, code, code_length);
         OK(uc_mem_map(uc, data_page, 0x1000, UC_PROT_READ | UC_PROT_WRITE));
-        OK(uc_mem_write(uc, boundary, &memory_value, sizeof(memory_value)));
-        OK(uc_reg_write(uc, UC_X86_REG_ZMM31, initial));
+        OK(WRITE_VALUES(uc, boundary, &memory_value, sizeof(memory_value)));
+        OK(WRITE_VECTOR(uc, UC_X86_REG_ZMM31, initial));
         OK(uc_reg_write(uc, UC_X86_REG_RAX, &rax));
         OK(uc_reg_write(uc, UC_X86_REG_K7, &mask));
         OK(uc_emu_start(uc, code_start, code_start + code_length, 0, 0));
-        OK(uc_reg_read(uc, UC_X86_REG_ZMM31, observed));
+        OK(READ_VECTOR(uc, UC_X86_REG_ZMM31, observed));
         TEST_CHECK(memcmp(observed, expected, sizeof(expected)) == 0);
         OK(uc_close(uc));
     }
@@ -614,13 +613,13 @@ static void test_x86_evex_vget_fault_suppression(void)
         memset(initial, 0x5a, sizeof(initial));
         setup_x86(&uc, UC_MODE_64, code, code_length);
         OK(uc_mem_map(uc, data_page, 0x1000, UC_PROT_READ | UC_PROT_WRITE));
-        OK(uc_mem_write(uc, boundary, &memory_value, sizeof(memory_value)));
-        OK(uc_reg_write(uc, UC_X86_REG_ZMM31, initial));
+        OK(WRITE_VALUES(uc, boundary, &memory_value, sizeof(memory_value)));
+        OK(WRITE_VECTOR(uc, UC_X86_REG_ZMM31, initial));
         OK(uc_reg_write(uc, UC_X86_REG_RAX, &rax));
         OK(uc_reg_write(uc, UC_X86_REG_K7, &mask));
         OK(uc_reg_write(uc, UC_X86_REG_MXCSR, &mxcsr));
         err = uc_emu_start(uc, code_start, code_start + code_length, 0, 0);
-        OK(uc_reg_read(uc, UC_X86_REG_ZMM31, observed));
+        OK(READ_VECTOR(uc, UC_X86_REG_ZMM31, observed));
         OK(uc_reg_read(uc, UC_X86_REG_MXCSR, &mxcsr));
         OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
         TEST_CHECK(err == UC_ERR_READ_UNMAPPED);
@@ -644,11 +643,11 @@ static void test_x86_evex_vget_fault_suppression(void)
 
         memset(initial, 0xa5, sizeof(initial));
         setup_x86(&uc, UC_MODE_64, code, code_length);
-        OK(uc_reg_write(uc, UC_X86_REG_ZMM31, initial));
+        OK(WRITE_VECTOR(uc, UC_X86_REG_ZMM31, initial));
         OK(uc_reg_write(uc, UC_X86_REG_RAX, &rax));
         OK(uc_reg_write(uc, UC_X86_REG_K7, &mask));
         OK(uc_emu_start(uc, code_start, code_start + code_length, 0, 0));
-        OK(uc_reg_read(uc, UC_X86_REG_ZMM31, observed));
+        OK(READ_VECTOR(uc, UC_X86_REG_ZMM31, observed));
         TEST_CHECK(memcmp(observed, (uint8_t[64]){0}, 64) == 0);
         OK(uc_close(uc));
     }
@@ -677,12 +676,12 @@ static void test_x86_evex_vget_fault_suppression(void)
         memcpy(expected + 8, source1 + 8, 8);
         memset(expected + 16, 0, 48);
         setup_x86(&uc, UC_MODE_64, code, code_length);
-        OK(uc_reg_write(uc, UC_X86_REG_ZMM31, initial));
-        OK(uc_reg_write(uc, UC_X86_REG_ZMM29, source1));
+        OK(WRITE_VECTOR(uc, UC_X86_REG_ZMM31, initial));
+        OK(WRITE_VECTOR(uc, UC_X86_REG_ZMM29, source1));
         OK(uc_reg_write(uc, UC_X86_REG_RAX, &rax));
         OK(uc_reg_write(uc, UC_X86_REG_K7, &mask));
         OK(uc_emu_start(uc, code_start, code_start + code_length, 0, 0));
-        OK(uc_reg_read(uc, UC_X86_REG_ZMM31, observed));
+        OK(READ_VECTOR(uc, UC_X86_REG_ZMM31, observed));
         TEST_CHECK(memcmp(observed, expected, sizeof(expected)) == 0);
         OK(uc_close(uc));
     }
@@ -706,12 +705,12 @@ static void test_x86_evex_vget_memory_exception_and_rip(void)
 
         setup_x86(&uc, UC_MODE_64, code, code_length);
         OK(uc_mem_map(uc, data_page, 0x1000, UC_PROT_READ | UC_PROT_WRITE));
-        OK(uc_mem_write(uc, data_page, &snan, sizeof(snan)));
+        OK(WRITE_VALUES(uc, data_page, &snan, sizeof(snan)));
         OK(uc_reg_write(uc, UC_X86_REG_RAX, &rax));
         OK(uc_reg_write(uc, UC_X86_REG_K7, &mask));
         OK(uc_reg_write(uc, UC_X86_REG_MXCSR, &mxcsr));
         OK(uc_emu_start(uc, code_start, code_start + code_length, 0, 0));
-        OK(uc_reg_read(uc, UC_X86_REG_ZMM31, observed));
+        OK(READ_VECTOR(uc, UC_X86_REG_ZMM31, observed));
         OK(uc_reg_read(uc, UC_X86_REG_MXCSR, &mxcsr));
         TEST_CHECK(get_element(observed, 0, 4) == UINT32_C(0x7fc12345));
         TEST_CHECK(mxcsr == UINT32_C(0x1f81));
@@ -738,11 +737,11 @@ static void test_x86_evex_vget_memory_exception_and_rip(void)
         uint32_t observed[4];
         uc_engine *uc;
 
-        memcpy(&code[6], &displacement, sizeof(displacement));
+        store_x86_le(&code[6], sizeof(displacement), (uint32_t)displacement);
         setup_x86(&uc, UC_MODE_64, code, sizeof(code));
-        OK(uc_mem_write(uc, memory_address, source, sizeof(source)));
+        OK(WRITE_VALUES(uc, memory_address, source, sizeof(source)));
         OK(uc_emu_start(uc, code_start, code_start + sizeof(code), 0, 0));
-        OK(uc_reg_read(uc, UC_X86_REG_XMM1, observed));
+        OK(READ_VECTOR(uc, UC_X86_REG_XMM1, observed));
         TEST_CHECK(memcmp(observed, expected, sizeof(expected)) == 0);
         OK(uc_close(uc));
     }
@@ -780,9 +779,9 @@ static void test_x86_evex_vget_aliasing(void)
         }
 
         setup_x86(&uc, UC_MODE_64, code, code_length);
-        OK(uc_reg_write(uc, UC_X86_REG_ZMM30, value));
+        OK(WRITE_VECTOR(uc, UC_X86_REG_ZMM30, value));
         OK(uc_emu_start(uc, code_start, code_start + code_length, 0, 0));
-        OK(uc_reg_read(uc, UC_X86_REG_ZMM30, observed));
+        OK(READ_VECTOR(uc, UC_X86_REG_ZMM30, observed));
         TEST_CHECK_(memcmp(observed, expected, sizeof(expected)) == 0,
                     "%s alias mismatch", op->name);
         OK(uc_close(uc));
@@ -822,12 +821,12 @@ static void test_x86_evex_vget_invalid(void)
 
         memset(initial, 0xa5, sizeof(initial));
         setup_x86(&uc, UC_MODE_64, cases[index].code, cases[index].size);
-        OK(uc_reg_write(uc, UC_X86_REG_ZMM1, initial));
+        OK(WRITE_VECTOR(uc, UC_X86_REG_ZMM1, initial));
         OK(uc_reg_write(uc, UC_X86_REG_RAX, &rax));
         OK(uc_reg_write(uc, UC_X86_REG_MXCSR, &mxcsr));
         err = uc_emu_start(uc, code_start, code_start + cases[index].size, 0,
                            0);
-        OK(uc_reg_read(uc, UC_X86_REG_ZMM1, observed));
+        OK(READ_VECTOR(uc, UC_X86_REG_ZMM1, observed));
         OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
         OK(uc_reg_read(uc, UC_X86_REG_MXCSR, &mxcsr));
         TEST_CHECK_(err == UC_ERR_INSN_INVALID, "%s did not #UD",
@@ -873,10 +872,10 @@ static void test_x86_evex_vget_32bit(void)
 
         memset(observed, 0xa5, sizeof(observed));
         setup_x86(&uc, UC_MODE_32, code, length);
-        OK(uc_reg_write(uc, UC_X86_REG_XMM2,
+        OK(WRITE_VECTOR(uc, UC_X86_REG_XMM2,
                         which ? mant_source : exp_source));
         OK(uc_emu_start(uc, code_start, code_start + length, 0, 0));
-        OK(uc_reg_read(uc, UC_X86_REG_XMM1, observed));
+        OK(READ_VECTOR(uc, UC_X86_REG_XMM1, observed));
         TEST_CHECK(memcmp(observed, which ? mant_expected : exp_expected,
                           sizeof(observed)) == 0);
         OK(uc_close(uc));

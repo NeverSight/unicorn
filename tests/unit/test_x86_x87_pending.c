@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-31:
+ * pack the two fields of an x87 register in host order. */
 /* Original pending x87 exception regression, NeverD contributors,
  * 2026-12-21. Licensed under the same terms as the Unicorn unit tests. */
 #include "unicorn_test.h"
@@ -51,6 +53,8 @@ static uc_engine *open_x87(const uint8_t *Code, size_t Size, uint16_t Status,
 {
     static const uint8_t ControlWord[2] = {0x7e, 0x03};
     uc_engine *UC = NULL;
+    const uint64_t Significand = UINT64_C(0x8000000000000000);
+    const uint16_t Exponent = 0x3fff;
     uint8_t Bytes[16], One[10];
     uint64_t Rax = 0x60001000, Rbx = Insn + 12, Rsp = 0x6000bc00;
     uint16_t TagWord = 0xff00;
@@ -59,10 +63,8 @@ static uc_engine *open_x87(const uint8_t *Code, size_t Size, uint16_t Status,
     memset(Bytes, 0x90, sizeof(Bytes));
     memcpy(Bytes, Code, Size);
     memcpy(Bytes + 12, ControlWord, sizeof(ControlWord));
-    memset(One, 0, sizeof(One));
-    One[7] = 0x80;
-    One[8] = 0xff;
-    One[9] = 0x3f;
+    memcpy(One, &Significand, sizeof(Significand));
+    memcpy(One + sizeof(Significand), &Exponent, sizeof(Exponent));
     OK(uc_open(UC_ARCH_X86, UC_MODE_64, &UC));
     OK(uc_mem_map(UC, CodePage, 0x1000, UC_PROT_ALL));
     OK(uc_mem_map(UC, DataPage, 0x10000, UC_PROT_READ | UC_PROT_WRITE));

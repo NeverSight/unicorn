@@ -1,6 +1,8 @@
+/* Modified by NeverD contributors, 2026-12-31:
+ * write the source qwords in guest order. */
 /* Original AVX-VNNI regression, NeverD contributors, 2026-12-21.
  * Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_x86_lanes.h"
 #include <string.h>
 
 /* The VEX forms of VPDPBUSD, VPDPBUSDS, VPDPWSSD and VPDPWSSDS, as recorded
@@ -56,7 +58,7 @@ static void Recorded(void)
         OK(uc_reg_write(UC, UC_X86_REG_YMM1, Case->Ymm1));
         OK(uc_reg_write(UC, UC_X86_REG_YMM2, Case->Ymm2));
         OK(uc_reg_write(UC, UC_X86_REG_YMM3, Case->Source));
-        OK(uc_mem_write(UC, Data, Case->Source, sizeof(Case->Source)));
+        OK(WRITE_VALUES(UC, Data, Case->Source, sizeof(Case->Source)));
         OK(uc_reg_write(UC, UC_X86_REG_RBX, &Rbx));
         OK(uc_emu_start(UC, Code, Code + Case->Size, 0, 0));
         OK(uc_reg_read(UC, UC_X86_REG_YMM1, Ymm1));

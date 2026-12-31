@@ -1,6 +1,8 @@
+/* Modified by NeverD contributors, 2026-12-31:
+ * load the control word and environment from little-endian memory. */
 /* Original x87 control-load regression, NeverD contributors, 2026-12-21.
  * Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_x86_lanes.h"
 
 #define UC_X86_FPU_VALUE(Name, Value) static const uint64_t Name = Value;
 #include "x86_fpu_control_load.def"
@@ -40,7 +42,7 @@ static uc_engine *open_code(const uint8_t *Bytes, size_t Size,
   OK(uc_mem_map(UC, Code, PageBytes, UC_PROT_ALL));
   OK(uc_mem_map(UC, Data, PageBytes, UC_PROT_READ | UC_PROT_WRITE));
   OK(uc_mem_write(UC, Code, Bytes, Size));
-  OK(uc_mem_write(UC, Data, Image, ImageBytes));
+  OK(WRITE_VALUES(UC, Data, Image, ImageBytes));
   OK(uc_reg_write(UC, UC_X86_REG_RBX, &BX));
   return UC;
 }

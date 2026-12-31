@@ -1,6 +1,8 @@
+/* Modified by NeverD contributors, 2026-12-31:
+ * encode and read the x87 memory image in little-endian order. */
 /* Original x87 transcendental regression, NeverD contributors, 2026-12-21.
  * Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_x86_lanes.h"
 #include <string.h>
 
 #define UC_X86_X87T_VALUE(Name, Value) static const uint64_t Name = Value;
@@ -46,16 +48,16 @@ static const uint8_t Epilogue[] = {0xdd, 0x7b, 0x40, 0xdb, 0x7b,
 
 static void put_extended(uint8_t *Bytes, Extended Value)
 {
-    memcpy(Bytes, &Value.Significand, 8);
-    memcpy(Bytes + 8, &Value.Exponent, 2);
+    store_x86_le(Bytes, 8, Value.Significand);
+    store_x86_le(Bytes + 8, 2, Value.Exponent);
 }
 
 static bool same_extended(const uint8_t *Bytes, Extended Value)
 {
     Extended Got;
 
-    memcpy(&Got.Significand, Bytes, 8);
-    memcpy(&Got.Exponent, Bytes + 8, 2);
+    Got.Significand = load_x86_le(Bytes, 8);
+    Got.Exponent = (uint16_t)load_x86_le(Bytes + 8, 2);
     return Got.Exponent == Value.Exponent &&
            Got.Significand == Value.Significand;
 }
@@ -79,7 +81,7 @@ static void Transcendentals(void)
         Size += sizeof(Case->Bytes);
         memcpy(Program + Size, Epilogue, sizeof(Epilogue));
         Size += sizeof(Epilogue);
-        memcpy(Image, &Case->Control, 2);
+        store_x86_le(Image, 2, Case->Control);
         put_extended(Image + 0x10, Case->Next);
         put_extended(Image + 0x20, Case->Top);
         OK(uc_open(UC_ARCH_X86, UC_MODE_64, &UC));
@@ -90,15 +92,15 @@ static void Transcendentals(void)
         OK(uc_reg_write(UC, UC_X86_REG_RBX, &BX));
         OK(uc_emu_start(UC, Code, Code + Size, 0, 0));
         OK(uc_mem_read(UC, Data, Image, sizeof(Image)));
-        memcpy(&Status, Image + 0x40, 2);
+        Status = (uint16_t)load_x86_le(Image + 0x40, 2);
         TEST_CHECK(Status == Case->Status);
         TEST_MSG("fsw %04x", Status);
         TEST_CHECK(same_extended(Image + 0x50, Case->First));
-        TEST_MSG("first %04x %016llx", *(uint16_t *)(Image + 0x58),
-                 (unsigned long long)*(uint64_t *)(Image + 0x50));
+        TEST_MSG("first %04x %016llx", (unsigned)load_x86_le(Image + 0x58, 2),
+                 (unsigned long long)load_x86_le(Image + 0x50, 8));
         TEST_CHECK(same_extended(Image + 0x60, Case->Second));
-        TEST_MSG("second %04x %016llx", *(uint16_t *)(Image + 0x68),
-                 (unsigned long long)*(uint64_t *)(Image + 0x60));
+        TEST_MSG("second %04x %016llx", (unsigned)load_x86_le(Image + 0x68, 2),
+                 (unsigned long long)load_x86_le(Image + 0x60, 8));
         OK(uc_close(UC));
     }
     TEST_CASE(NULL);

@@ -1,6 +1,8 @@
+/* Modified by NeverD contributors, 2026-12-31:
+ * encode and read the x87 memory image in little-endian order. */
 /* Original x87 state regression, NeverD contributors, 2026-12-21.
  * Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_x86_lanes.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -51,8 +53,8 @@ static const uint8_t Epilogue[] = {0xdd, 0x7b, 0x40, 0xdd, 0xb3,
 static void put_extended(uint8_t *Bytes, uint16_t Exponent,
                          uint64_t Significand)
 {
-    memcpy(Bytes, &Significand, 8);
-    memcpy(Bytes + 8, &Exponent, 2);
+    store_x86_le(Bytes, 8, Significand);
+    store_x86_le(Bytes + 8, 2, Exponent);
 }
 
 static void parse_bytes(const char *Text, uint8_t *Bytes, size_t Count)
@@ -75,8 +77,8 @@ static int register_matches(const char *Expected, int Empty,
     if (Empty) {
         return 0;
     }
-    memcpy(&Significand, Saved, 8);
-    memcpy(&Exponent, Saved + 8, 2);
+    Significand = load_x86_le(Saved, 8);
+    Exponent = (uint16_t)load_x86_le(Saved + 8, 2);
     return Exponent == (uint16_t)strtoul(Expected, NULL, 16) &&
            Significand == strtoull(Expected + 5, NULL, 16);
 }
@@ -100,7 +102,7 @@ static void run_cases(uint64_t Limit)
         Size += Case->Size;
         memcpy(Program + Size, Epilogue, sizeof(Epilogue));
         Size += sizeof(Epilogue);
-        memcpy(Image, &Case->Control, 2);
+        store_x86_le(Image, 2, Case->Control);
         put_extended(Image + 0x10, Case->NextExponent, Case->NextSignificand);
         put_extended(Image + 0x20, Case->TopExponent, Case->TopSignificand);
         parse_bytes(Case->Operand, Image + 0x30, 10);
@@ -112,8 +114,8 @@ static void run_cases(uint64_t Limit)
         OK(uc_reg_write(UC, UC_X86_REG_RBX, &BX));
         OK(uc_emu_start(UC, Code, Code + Size, Limit, 0));
         OK(uc_mem_read(UC, Data, Image, sizeof(Image)));
-        memcpy(&Status, Image + 0x40, 2);
-        memcpy(&Tags, Image + 0x88, 2);
+        Status = (uint16_t)load_x86_le(Image + 0x40, 2);
+        Tags = (uint16_t)load_x86_le(Image + 0x88, 2);
         TEST_CHECK(Status == Case->Status);
         TEST_MSG("fsw %04x", Status);
         TEST_CHECK(Tags == Case->Tags);
