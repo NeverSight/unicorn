@@ -3,6 +3,7 @@
  */
 /* Modified by NeverD contributors, 2026-12-30: overlapping batch IDs. */
 /* Modified by NeverD contributors, 2026-12-31: portable scalar inputs. */
+/* Modified by NeverD contributors, 2026-12-31: MMX register views. */
 #include "test_x86_lanes.h"
 
 enum { Code = 0x1000, Page = 0x1000, Data = 0x4000, RegisterCount = 16 };
@@ -1404,6 +1405,90 @@ static void test_fp_views(void)
         }
         OK(uc_close(uc));
     }
+}
+
+/* MMn is a view of physical FPn, even when ST0 refers to another slot. */
+static void test_mmx_views(void)
+{
+    const uc_mode modes[] = {UC_MODE_16, UC_MODE_32, UC_MODE_64};
+    const uint16_t status = 3 << 11, empty = UINT16_MAX;
+    union {
+        uint64_t align;
+        uint8_t bytes[sizeof(uint64_t) + 2];
+    } buf;
+    uint8_t *value = buf.bytes + 1;
+
+    for (unsigned m = 0; m < 3; ++m) {
+        uc_engine *uc;
+        uint16_t word;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_reg_write(uc, UC_X86_REG_FPSW, &status));
+        OK(uc_reg_write(uc, UC_X86_REG_FPTAG, &empty));
+        for (unsigned i = 0; i < 8; ++i) {
+            int id = UC_X86_REG_MM0 + i;
+            uint64_t initial = UINT64_C(0x80000000ff00ff00) + i;
+            uint64_t changed = UINT64_C(0x0123456789abcdef) - i;
+            uint16_t exponent = 0x3fff + i;
+            uint8_t fp[sizeof(initial) + sizeof(exponent)];
+            size_t size = sizeof(initial) - 1;
+
+            memcpy(fp, &initial, sizeof(initial));
+            memcpy(fp + sizeof(initial), &exponent, sizeof(exponent));
+            OK(uc_reg_write(uc, UC_X86_REG_FP0 + i, fp));
+            memset(buf.bytes, 0xa5, sizeof(buf.bytes));
+            uc_assert_err(UC_ERR_OVERFLOW, uc_reg_read2(uc, id, value, &size));
+            TEST_CHECK(value[0] == 0xa5 && value[7] == 0xa5);
+            size = sizeof(initial) - 1;
+            uc_assert_err(UC_ERR_OVERFLOW, uc_reg_write2(uc, id, value, &size));
+            size = sizeof(initial) + 1;
+            OK(uc_reg_read2(uc, id, value, &size));
+            TEST_CHECK(size == sizeof(initial));
+            TEST_CHECK(!memcmp(value, &initial, sizeof(initial)));
+            TEST_CHECK(buf.bytes[0] == 0xa5 && value[8] == 0xa5);
+
+            memcpy(value, &changed, sizeof(changed));
+            size = sizeof(changed) + 1;
+            OK(uc_reg_write2(uc, id, value, &size));
+            TEST_CHECK(size == sizeof(changed));
+            OK(uc_reg_read(uc, UC_X86_REG_FP0 + i, fp));
+            TEST_CHECK(!memcmp(fp, &changed, sizeof(changed)));
+            TEST_CHECK(!memcmp(fp + sizeof(changed), &exponent, sizeof(exponent)));
+        }
+        OK(uc_reg_read(uc, UC_X86_REG_FPSW, &word));
+        TEST_CHECK(word == status);
+        OK(uc_reg_read(uc, UC_X86_REG_FPTAG, &word));
+        TEST_CHECK(word == empty);
+        OK(uc_close(uc));
+    }
+}
+
+static void test_mmx_context(void)
+{
+    const uint8_t code[] = {0x0f, 0x6f, 0xf1}; /* movq mm6, mm1 */
+    const uint64_t first = UINT64_C(0x7654321089abcdef);
+    const uint64_t second = UINT64_C(0xfedcba9876543210);
+    uint64_t value = 0;
+    uc_engine *uc;
+    uc_context *ctx;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_MM1, &first));
+    OK(uc_context_alloc(uc, &ctx));
+    OK(uc_context_save(uc, ctx));
+    OK(uc_context_reg_read(ctx, UC_X86_REG_MM1, &value));
+    TEST_CHECK(value == first);
+    OK(uc_context_reg_write(ctx, UC_X86_REG_MM1, &second));
+    OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_MM6, &value));
+    TEST_CHECK(value == first);
+    OK(uc_context_restore(uc, ctx));
+    OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_MM6, &value));
+    TEST_CHECK(value == second);
+    OK(uc_context_free(ctx));
+    OK(uc_close(uc));
 }
 
 /* Repeated IDs and overlapping views must behave like sequential calls,
@@ -6534,6 +6619,8 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"vector_views", test_vector_views},
              {"packed_controls", test_packed_controls},
              {"fp_views", test_fp_views},
+             {"mmx_views", test_mmx_views},
+             {"mmx_context", test_mmx_context},
              {"batch_order", test_batch_order},
              {"batch_dword_ids", test_batch_dword_ids},
              {"register_batches", test_register_batches},
