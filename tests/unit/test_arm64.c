@@ -2,7 +2,7 @@
 /* Modified by NeverD contributors, 2026-12-23: register access in a context. */
 /* Modified by NeverD contributors, 2026-12-28: live and saved batch reads. */
 /* Modified by NeverD contributors, 2026-12-30: packed register buffers and
- * ordered batch transfers, FP control and status. */
+ * ordered batch transfers, FP control and status, CPACR_EL1 width. */
 #include "acutest.h"
 #include "unicorn/unicorn.h"
 #include "unicorn_test.h"
@@ -1176,6 +1176,23 @@ static void test_arm64_context_hw_breakpoint(void)
     OK(uc_close(uc));
 }
 
+/* The dedicated register takes four bytes. Read the full system register
+ * to catch a sign extension into the high word. */
+static void test_arm64_cpacr_word(void)
+{
+    uc_engine *uc;
+    uc_arm64_cp_reg cpacr = {1, 0, 3, 0, 2, 0};
+    uint32_t value = 0x80330000;
+    size_t size = sizeof(value);
+
+    OK(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
+    OK(uc_reg_write2(uc, UC_ARM64_REG_CPACR_EL1, &value, &size));
+    TEST_CHECK(size == sizeof(value));
+    OK(uc_reg_read(uc, UC_ARM64_REG_CP_REG, &cpacr));
+    TEST_CHECK(cpacr.val == value);
+    OK(uc_close(uc));
+}
+
 /* Values embedded in a byte buffer have no alignment guarantee. Keep
  * surrounding bytes and the selector fields of a system register intact. */
 static void test_arm64_register_buffers(void)
@@ -1403,6 +1420,7 @@ TEST_LIST = {{"test_arm64_context_regs", test_arm64_context_regs},
              {"test_arm64_context", test_arm64_context},
              {"test_arm64_context_hw_breakpoint",
               test_arm64_context_hw_breakpoint},
+             {"test_arm64_cpacr_word", test_arm64_cpacr_word},
              {"test_arm64_register_buffers", test_arm64_register_buffers},
              {"test_arm64_batch_reads", test_arm64_batch_reads},
              {"test_arm64_batch_writes", test_arm64_batch_writes},
