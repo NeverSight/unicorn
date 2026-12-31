@@ -6,6 +6,7 @@
 /* Modified by NeverD contributors, 2026-12-31: MMX views and batch ordering. */
 /* Modified by NeverD contributors, 2026-12-31: batch size ordering. */
 /* Modified by NeverD contributors, 2026-12-31: ordered vector and dword batches. */
+/* Modified by NeverD contributors, 2026-12-31: mixed GPR batches. */
 #include "test_x86_lanes.h"
 
 enum { Code = 0x1000, Page = 0x1000, Data = 0x4000, RegisterCount = 16 };
@@ -1623,6 +1624,70 @@ static void test_batch_long_dwords(void)
     TEST_CHECK(a == UINT64_C(0xabcd012398765432));
     TEST_CHECK(b == UINT64_C(0xcdef01230123abcd));
     TEST_CHECK(r15 == UINT64_C(0x1234567889abcdef));
+    OK(uc_close(uc));
+}
+
+/* Change widths twice by replacing upcoming IDs. The dword after R15
+ * replaces the second ID that the full-width read just produced. */
+static void test_batch_mixed_ids(void)
+{
+    const int next[] = {UC_X86_REG_ECX, UC_X86_REG_RDX};
+    uint32_t eax = UC_X86_REG_R15, ecx = UC_X86_REG_R14;
+    uint64_t r15, r14 = UINT64_C(0xfedcba9876543210);
+    uc_engine *uc;
+
+    memcpy(&r15, next, sizeof(r15));
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_reg_write(uc, UC_X86_REG_EAX, &eax));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &ecx));
+    OK(uc_reg_write(uc, UC_X86_REG_R15, &r15));
+    OK(uc_reg_write(uc, UC_X86_REG_R14, &r14));
+    for (unsigned checked = 0; checked < 2; ++checked) {
+        int ids[] = {UC_X86_REG_EAX, UC_X86_REG_R8D, UC_X86_REG_R9D,
+                     UC_X86_REG_R10D, UC_X86_REG_R14D};
+        uint64_t wide = 0;
+        uint32_t low = 0;
+        void *dst[] = {&ids[1], &ids[2], &ids[3], &wide, &low};
+        size_t sizes[] = {8, 8, 8, 8, 8};
+        const size_t expected[] = {4, 8, 4, 8, 4};
+
+        if (checked) {
+            OK(uc_reg_read_batch2(uc, ids, dst, sizes, 5));
+            TEST_CHECK(!memcmp(sizes, expected, sizeof(sizes)));
+        } else {
+            OK(uc_reg_read_batch(uc, ids, dst, 5));
+        }
+        TEST_CHECK(ids[1] == UC_X86_REG_R15 && ids[2] == UC_X86_REG_ECX);
+        TEST_CHECK(ids[3] == UC_X86_REG_R14);
+        TEST_CHECK(wide == r14 && low == (uint32_t)r14);
+    }
+    OK(uc_close(uc));
+}
+
+/* Read a dword from its own capacity after it has been updated. A short
+ * qword must leave both that register and the remaining sizes alone. */
+static void test_batch_mixed_limits(void)
+{
+    const int ids[] = {UC_X86_REG_R15, UC_X86_REG_R15D, UC_X86_REG_RBX,
+                       UC_X86_REG_EBX};
+    uint64_t first = UINT64_C(0xfedcba9876543210);
+    uint64_t keep = UINT64_C(0xabcd0123456789ef), got = 0;
+    size_t sizes[] = {16, SIZE_MAX, 7, 16};
+    const size_t expected[] = {8, 4, 7, 16};
+    const void *src[] = {&first, &sizes[1], &first, &first};
+    uint32_t low;
+    uc_engine *uc;
+
+    memcpy(&low, &expected[1], sizeof(low));
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_reg_write(uc, UC_X86_REG_RBX, &keep));
+    uc_assert_err(UC_ERR_OVERFLOW,
+                  uc_reg_write_batch2(uc, ids, src, sizes, 4));
+    TEST_CHECK(!memcmp(sizes, expected, sizeof(sizes)));
+    OK(uc_reg_read(uc, UC_X86_REG_R15, &got));
+    TEST_CHECK(got == (UINT64_C(0xfedcba9800000000) | low));
+    OK(uc_reg_read(uc, UC_X86_REG_RBX, &got));
+    TEST_CHECK(got == keep);
     OK(uc_close(uc));
 }
 
@@ -6793,6 +6858,8 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"batch_qword_ids", test_batch_qword_ids},
              {"batch_vector_ids", test_batch_vector_ids},
              {"batch_long_dwords", test_batch_long_dwords},
+             {"batch_mixed_ids", test_batch_mixed_ids},
+             {"batch_mixed_limits", test_batch_mixed_limits},
              {"batch_order", test_batch_order},
              {"batch_dword_ids", test_batch_dword_ids},
              {"batch_capacity_order", test_batch_capacity_order},
