@@ -20,7 +20,8 @@
    value read by RDPID in both guest modes. */
 /* Modified by NeverD contributors, 2026-12-30: use native register
    widths, distinguish vector lanes from guest memory bytes and check
-   zero-extension of EIP. */
+   zero-extension of EIP and packed register buffers. */
+#include <stddef.h>
 #include "unicorn_test.h"
 #include "test_word.h"
 #include "test_x86_lanes.h"
@@ -12042,6 +12043,54 @@ static void test_x86_eip_zero_extend(void)
     OK(uc_context_reg_read(ctx, UC_X86_REG_RIP, &rip));
     TEST_CHECK(rip == eip);
     OK(uc_context_free(ctx));
+    OK(uc_close(uc));
+}
+
+/* A caller can embed register values at byte offsets. Only the fields
+ * belonging to the requested register may change on a read. */
+static void test_x86_register_buffers(void)
+{
+    uc_engine *uc;
+    uint16_t word = 0x807f;
+    uint32_t dword = 0xfedcba98;
+    uint64_t qword = UINT64_C(0xfedcba9876543210);
+    uc_x86_mmr gdtr = {0, 0x123456789abcULL, 0x4321, 0};
+    uc_x86_msr msr = {0xc0000100, 0x7fff12345000ULL};
+    int regs[] = {UC_X86_REG_R16W, UC_X86_REG_R17D, UC_X86_REG_CR2,
+                  UC_X86_REG_GDTR, UC_X86_REG_MSR};
+    const void *values[] = {&word, &dword, &qword, &gdtr, &msr};
+    size_t sizes[] = {sizeof(word), sizeof(dword), sizeof(qword),
+                      sizeof(gdtr), sizeof(msr)};
+    enum { Count = sizeof(regs) / sizeof(regs[0]) };
+    union buffer {
+        uint64_t align;
+        unsigned char bytes[sizeof(uc_x86_mmr) + 2];
+    } in[Count], out[Count], expected[Count];
+    void *src[Count], *dst[Count];
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    memset(in, 0x55, sizeof(in));
+    memset(out, 0xa5, sizeof(out));
+    for (int i = 0; i < Count; i++) {
+        src[i] = in[i].bytes + 1;
+        dst[i] = out[i].bytes + 1;
+        memcpy(src[i], values[i], sizes[i]);
+    }
+    memcpy((uint8_t *)dst[4] + offsetof(uc_x86_msr, rid), &msr.rid,
+           sizeof(msr.rid));
+    memcpy(expected, out, sizeof(out));
+    for (int i = 0; i < 3; i++) {
+        memcpy(expected[i].bytes + 1, values[i], sizes[i]);
+    }
+    memcpy(expected[3].bytes + 1 + offsetof(uc_x86_mmr, base), &gdtr.base,
+           sizeof(gdtr.base));
+    memcpy(expected[3].bytes + 1 + offsetof(uc_x86_mmr, limit), &gdtr.limit,
+           sizeof(gdtr.limit));
+    memcpy(expected[4].bytes + 1 + offsetof(uc_x86_msr, value), &msr.value,
+           sizeof(msr.value));
+    OK(uc_reg_write_batch(uc, regs, src, Count));
+    OK(uc_reg_read_batch(uc, regs, dst, Count));
+    TEST_CHECK(!memcmp(out, expected, sizeof(out)));
     OK(uc_close(uc));
 }
 
@@ -24296,6 +24345,7 @@ TEST_LIST = {
     {"test_x86_16_exit_high_cs", test_x86_16_exit_high_cs},
     {"test_x86_msr_api_unknown", test_x86_msr_api_unknown},
     {"test_x86_eip_zero_extend", test_x86_eip_zero_extend},
+    {"test_x86_register_buffers", test_x86_register_buffers},
     {"test_x86_flags_writes", test_x86_flags_writes},
     {"test_x86_context_regs", test_x86_context_regs},
     {"test_x86_context_xinuse", test_x86_context_xinuse},

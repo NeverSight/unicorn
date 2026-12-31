@@ -1,6 +1,6 @@
 /* Unicorn Emulator Engine */
 /* Modified by NeverD contributors, 2026-12-30: vector lane order and
- * zero-extension of 32-bit register writes. */
+ * zero-extension of 32-bit writes and packed register buffers. */
 /* Modified by NeverD contributors, 2026-12-19: register initialization, access and PC reads. */
 /* Modified by NeverD contributors, 2026-12-23: the 16-bit PC from the CS base;
    MSR accesses that fault are an invalid argument; flag writes keep only the
@@ -260,24 +260,59 @@ static void reg_reset(struct uc_struct *uc)
     }
 }
 
+/* Register buffers can start at any byte. Keep the public structure
+ * layout, including its padding. IDTR and GDTR use only the base and
+ * the low 16 bits of the limit. */
+static void x86_mmr_read(uint8_t *value, const SegmentCache *reg, int mode,
+                         bool base_and_limit_only)
+{
+    uint8_t *limit = value + offsetof(uc_x86_mmr, limit);
+    uint8_t *base = value + offsetof(uc_x86_mmr, base);
+
+    stl_he_p(limit, base_and_limit_only ? (uint16_t)reg->limit : reg->limit);
+    stq_he_p(base, mode == UC_MODE_64 ? reg->base : (uint32_t)reg->base);
+    if (!base_and_limit_only) {
+        stw_he_p(value + offsetof(uc_x86_mmr, selector), reg->selector);
+        stl_he_p(value + offsetof(uc_x86_mmr, flags), reg->flags);
+    }
+}
+
+static void x86_mmr_write(SegmentCache *reg, const uint8_t *value, int mode,
+                          bool base_and_limit_only)
+{
+    uint32_t limit = ldl_he_p(value + offsetof(uc_x86_mmr, limit));
+    uint64_t base = ldq_he_p(value + offsetof(uc_x86_mmr, base));
+
+    reg->limit = base_and_limit_only ? (uint16_t)limit : limit;
+    reg->base = mode == UC_MODE_64 ? base : (uint32_t)base;
+    if (!base_and_limit_only) {
+        reg->selector = lduw_he_p(value + offsetof(uc_x86_mmr, selector));
+        reg->flags = ldl_he_p(value + offsetof(uc_x86_mmr, flags));
+    }
+}
+
 /* RDMSR and WRMSR raise #GP for an MSR they do not know, which outside a run
  * jumped through no saved context and crashed: the register API reports such
  * an MSR as an invalid argument, not as a deprecated register, and runs no
  * instruction hook. False for such an MSR. */
-static bool x86_msr_read(CPUX86State *env, uc_x86_msr *msr)
+static bool x86_msr_read(CPUX86State *env, uint8_t *msr)
 {
+    uint32_t rid = ldl_he_p(msr + offsetof(uc_x86_msr, rid));
     uint64_t value;
 
-    if (!x86_api_msr_read(env, msr->rid, &value)) {
+    if (!x86_api_msr_read(env, rid, &value)) {
         return false;
     }
-    msr->value = value;
+    stq_he_p(msr + offsetof(uc_x86_msr, value), value);
     return true;
 }
 
-static bool x86_msr_write(CPUX86State *env, uc_x86_msr *msr)
+static bool x86_msr_write(CPUX86State *env, const uint8_t *msr)
 {
-    return x86_api_msr_write(env, msr->rid, msr->value);
+    uint32_t rid = ldl_he_p(msr + offsetof(uc_x86_msr, rid));
+    uint64_t value = ldq_he_p(msr + offsetof(uc_x86_msr, value));
+
+    return x86_api_msr_write(env, rid, value);
 }
 
 static bool x86_tilecfg_is_init_state(const uint8_t tilecfg[64])
@@ -563,14 +598,12 @@ x86_read_special(CPUX86State *env, int mode, unsigned regid,
         }
         if (regid >= UC_X86_REG_R16W && regid <= UC_X86_REG_R31W) {
             CHECK_REG_TYPE(uint16_t);
-            *(uint16_t *)value =
-                READ_WORD(env->apx_regs[regid - UC_X86_REG_R16W]);
+            stw_he_p(value, env->apx_regs[regid - UC_X86_REG_R16W]);
             return ret;
         }
         if (regid >= UC_X86_REG_R16D && regid <= UC_X86_REG_R31D) {
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value =
-                READ_DWORD(env->apx_regs[regid - UC_X86_REG_R16D]);
+            stl_he_p(value, env->apx_regs[regid - UC_X86_REG_R16D]);
             return ret;
         }
     }
@@ -585,23 +618,23 @@ x86_read_special(CPUX86State *env, int mode, unsigned regid,
             break;
         case UC_X86_REG_ES:
             CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = env->segs[R_ES].selector;
+            stw_he_p(value, env->segs[R_ES].selector);
             return ret;
         case UC_X86_REG_SS:
             CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = env->segs[R_SS].selector;
+            stw_he_p(value, env->segs[R_SS].selector);
             return ret;
         case UC_X86_REG_DS:
             CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = env->segs[R_DS].selector;
+            stw_he_p(value, env->segs[R_DS].selector);
             return ret;
         case UC_X86_REG_FS:
             CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = env->segs[R_FS].selector;
+            stw_he_p(value, env->segs[R_FS].selector);
             return ret;
         case UC_X86_REG_GS:
             CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = env->segs[R_GS].selector;
+            stw_he_p(value, env->segs[R_GS].selector);
             return ret;
         case UC_X86_REG_FS_BASE:
             CHECK_REG_TYPE(uint32_t);
@@ -619,7 +652,7 @@ x86_read_special(CPUX86State *env, int mode, unsigned regid,
         case UC_X86_REG_CR3:
         case UC_X86_REG_CR4:
             CHECK_REG_TYPE(int32_t);
-            *(int32_t *)value = env->cr[regid - UC_X86_REG_CR0];
+            stl_he_p(value, env->cr[regid - UC_X86_REG_CR0]);
             break;
         case UC_X86_REG_DR0:
         case UC_X86_REG_DR1:
@@ -630,59 +663,51 @@ x86_read_special(CPUX86State *env, int mode, unsigned regid,
         case UC_X86_REG_DR6:
         case UC_X86_REG_DR7:
             CHECK_REG_TYPE(int32_t);
-            *(int32_t *)value = env->dr[regid - UC_X86_REG_DR0];
+            stl_he_p(value, env->dr[regid - UC_X86_REG_DR0]);
             break;
         case UC_X86_REG_CS:
             CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = (uint16_t)env->segs[R_CS].selector;
+            stw_he_p(value, env->segs[R_CS].selector);
             break;
         case UC_X86_REG_DS:
             CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = (uint16_t)env->segs[R_DS].selector;
+            stw_he_p(value, env->segs[R_DS].selector);
             break;
         case UC_X86_REG_SS:
             CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = (uint16_t)env->segs[R_SS].selector;
+            stw_he_p(value, env->segs[R_SS].selector);
             break;
         case UC_X86_REG_ES:
             CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = (uint16_t)env->segs[R_ES].selector;
+            stw_he_p(value, env->segs[R_ES].selector);
             break;
         case UC_X86_REG_FS:
             CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = (uint16_t)env->segs[R_FS].selector;
+            stw_he_p(value, env->segs[R_FS].selector);
             break;
         case UC_X86_REG_GS:
             CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = (uint16_t)env->segs[R_GS].selector;
+            stw_he_p(value, env->segs[R_GS].selector);
             break;
         case UC_X86_REG_IDTR:
             CHECK_REG_TYPE(uc_x86_mmr);
-            ((uc_x86_mmr *)value)->limit = (uint16_t)env->idt.limit;
-            ((uc_x86_mmr *)value)->base = (uint32_t)env->idt.base;
+            x86_mmr_read(value, &env->idt, mode, true);
             break;
         case UC_X86_REG_GDTR:
             CHECK_REG_TYPE(uc_x86_mmr);
-            ((uc_x86_mmr *)value)->limit = (uint16_t)env->gdt.limit;
-            ((uc_x86_mmr *)value)->base = (uint32_t)env->gdt.base;
+            x86_mmr_read(value, &env->gdt, mode, true);
             break;
         case UC_X86_REG_LDTR:
             CHECK_REG_TYPE(uc_x86_mmr);
-            ((uc_x86_mmr *)value)->limit = env->ldt.limit;
-            ((uc_x86_mmr *)value)->base = (uint32_t)env->ldt.base;
-            ((uc_x86_mmr *)value)->selector = (uint16_t)env->ldt.selector;
-            ((uc_x86_mmr *)value)->flags = env->ldt.flags;
+            x86_mmr_read(value, &env->ldt, mode, false);
             break;
         case UC_X86_REG_TR:
             CHECK_REG_TYPE(uc_x86_mmr);
-            ((uc_x86_mmr *)value)->limit = env->tr.limit;
-            ((uc_x86_mmr *)value)->base = (uint32_t)env->tr.base;
-            ((uc_x86_mmr *)value)->selector = (uint16_t)env->tr.selector;
-            ((uc_x86_mmr *)value)->flags = env->tr.flags;
+            x86_mmr_read(value, &env->tr, mode, false);
             break;
         case UC_X86_REG_MSR:
             CHECK_REG_TYPE(uc_x86_msr);
-            if (!x86_msr_read(env, (uc_x86_msr *)value)) {
+            if (!x86_msr_read(env, value)) {
                 return UC_ERR_ARG;
             }
             break;
@@ -724,7 +749,7 @@ x86_read_special(CPUX86State *env, int mode, unsigned regid,
         case UC_X86_REG_R30:
         case UC_X86_REG_R31:
             CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = env->apx_regs[regid - UC_X86_REG_R16];
+            stq_he_p(value, env->apx_regs[regid - UC_X86_REG_R16]);
             break;
         case UC_X86_REG_CR0:
         case UC_X86_REG_CR1:
@@ -732,12 +757,12 @@ x86_read_special(CPUX86State *env, int mode, unsigned regid,
         case UC_X86_REG_CR3:
         case UC_X86_REG_CR4:
             CHECK_REG_TYPE(int64_t);
-            *(int64_t *)value = env->cr[regid - UC_X86_REG_CR0];
+            stq_he_p(value, env->cr[regid - UC_X86_REG_CR0]);
             break;
         case UC_X86_REG_CR8:
             /* The task priority, where MOV to and from CR8 keeps it. */
             CHECK_REG_TYPE(int64_t);
-            *(int64_t *)value = env->v_tpr;
+            stq_he_p(value, env->v_tpr);
             break;
         case UC_X86_REG_DR0:
         case UC_X86_REG_DR1:
@@ -748,59 +773,51 @@ x86_read_special(CPUX86State *env, int mode, unsigned regid,
         case UC_X86_REG_DR6:
         case UC_X86_REG_DR7:
             CHECK_REG_TYPE(int64_t);
-            *(int64_t *)value = env->dr[regid - UC_X86_REG_DR0];
+            stq_he_p(value, env->dr[regid - UC_X86_REG_DR0]);
             break;
         case UC_X86_REG_CS:
             CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = (uint16_t)env->segs[R_CS].selector;
+            stw_he_p(value, env->segs[R_CS].selector);
             break;
         case UC_X86_REG_DS:
             CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = (uint16_t)env->segs[R_DS].selector;
+            stw_he_p(value, env->segs[R_DS].selector);
             break;
         case UC_X86_REG_SS:
             CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = (uint16_t)env->segs[R_SS].selector;
+            stw_he_p(value, env->segs[R_SS].selector);
             break;
         case UC_X86_REG_ES:
             CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = (uint16_t)env->segs[R_ES].selector;
+            stw_he_p(value, env->segs[R_ES].selector);
             break;
         case UC_X86_REG_FS:
             CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = (uint16_t)env->segs[R_FS].selector;
+            stw_he_p(value, env->segs[R_FS].selector);
             break;
         case UC_X86_REG_GS:
             CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = (uint16_t)env->segs[R_GS].selector;
+            stw_he_p(value, env->segs[R_GS].selector);
             break;
         case UC_X86_REG_IDTR:
             CHECK_REG_TYPE(uc_x86_mmr);
-            ((uc_x86_mmr *)value)->limit = (uint16_t)env->idt.limit;
-            ((uc_x86_mmr *)value)->base = env->idt.base;
+            x86_mmr_read(value, &env->idt, mode, true);
             break;
         case UC_X86_REG_GDTR:
             CHECK_REG_TYPE(uc_x86_mmr);
-            ((uc_x86_mmr *)value)->limit = (uint16_t)env->gdt.limit;
-            ((uc_x86_mmr *)value)->base = env->gdt.base;
+            x86_mmr_read(value, &env->gdt, mode, true);
             break;
         case UC_X86_REG_LDTR:
             CHECK_REG_TYPE(uc_x86_mmr);
-            ((uc_x86_mmr *)value)->limit = env->ldt.limit;
-            ((uc_x86_mmr *)value)->base = env->ldt.base;
-            ((uc_x86_mmr *)value)->selector = (uint16_t)env->ldt.selector;
-            ((uc_x86_mmr *)value)->flags = env->ldt.flags;
+            x86_mmr_read(value, &env->ldt, mode, false);
             break;
         case UC_X86_REG_TR:
             CHECK_REG_TYPE(uc_x86_mmr);
-            ((uc_x86_mmr *)value)->limit = env->tr.limit;
-            ((uc_x86_mmr *)value)->base = env->tr.base;
-            ((uc_x86_mmr *)value)->selector = (uint16_t)env->tr.selector;
-            ((uc_x86_mmr *)value)->flags = env->tr.flags;
+            x86_mmr_read(value, &env->tr, mode, false);
             break;
         case UC_X86_REG_MSR:
             CHECK_REG_TYPE(uc_x86_msr);
-            if (!x86_msr_read(env, (uc_x86_msr *)value)) {
+            if (!x86_msr_read(env, value)) {
                 return UC_ERR_ARG;
             }
             break;
@@ -1172,13 +1189,13 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
         if (regid >= UC_X86_REG_R16W && regid <= UC_X86_REG_R31W) {
             CHECK_REG_TYPE(uint16_t);
             WRITE_WORD(env->apx_regs[regid - UC_X86_REG_R16W],
-                       *(const uint16_t *)value);
+                       lduw_he_p(value));
             env->xstate_bv |= XSTATE_APX_MASK;
             return ret;
         }
         if (regid >= UC_X86_REG_R16D && regid <= UC_X86_REG_R31D) {
             CHECK_REG_TYPE(uint32_t);
-            env->apx_regs[regid - UC_X86_REG_R16D] = *(const uint32_t *)value;
+            env->apx_regs[regid - UC_X86_REG_R16D] = (uint32_t)ldl_he_p(value);
             env->xstate_bv |= XSTATE_APX_MASK;
             return ret;
         }
@@ -1195,23 +1212,23 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
             break;
         case UC_X86_REG_ES:
             CHECK_REG_TYPE(uint16_t);
-            load_seg_16_helper(env, R_ES, *(uint16_t *)value);
+            load_seg_16_helper(env, R_ES, lduw_he_p(value));
             return ret;
         case UC_X86_REG_SS:
             CHECK_REG_TYPE(uint16_t);
-            load_seg_16_helper(env, R_SS, *(uint16_t *)value);
+            load_seg_16_helper(env, R_SS, lduw_he_p(value));
             return ret;
         case UC_X86_REG_DS:
             CHECK_REG_TYPE(uint16_t);
-            load_seg_16_helper(env, R_DS, *(uint16_t *)value);
+            load_seg_16_helper(env, R_DS, lduw_he_p(value));
             return ret;
         case UC_X86_REG_FS:
             CHECK_REG_TYPE(uint16_t);
-            load_seg_16_helper(env, R_FS, *(uint16_t *)value);
+            load_seg_16_helper(env, R_FS, lduw_he_p(value));
             return ret;
         case UC_X86_REG_GS:
             CHECK_REG_TYPE(uint16_t);
-            load_seg_16_helper(env, R_GS, *(uint16_t *)value);
+            load_seg_16_helper(env, R_GS, lduw_he_p(value));
             return ret;
         }
         // fall-thru
@@ -1221,7 +1238,7 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
             break;
         case UC_X86_REG_CR0:
             CHECK_REG_TYPE(uint32_t);
-            cpu_x86_update_cr0(env, *(uint32_t *)value);
+            cpu_x86_update_cr0(env, (uint32_t)ldl_he_p(value));
             goto write_cr;
         case UC_X86_REG_CR1:
         case UC_X86_REG_CR2:
@@ -1229,13 +1246,13 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
             goto write_cr;
         case UC_X86_REG_CR3:
             CHECK_REG_TYPE(uint32_t);
-            cpu_x86_update_cr3(env, *(uint32_t *)value);
+            cpu_x86_update_cr3(env, (uint32_t)ldl_he_p(value));
             goto write_cr;
         case UC_X86_REG_CR4:
             CHECK_REG_TYPE(uint32_t);
-            cpu_x86_update_cr4(env, *(uint32_t *)value);
+            cpu_x86_update_cr4(env, (uint32_t)ldl_he_p(value));
         write_cr:
-            env->cr[regid - UC_X86_REG_CR0] = *(uint32_t *)value;
+            env->cr[regid - UC_X86_REG_CR0] = (uint32_t)ldl_he_p(value);
             break;
         case UC_X86_REG_DR0:
         case UC_X86_REG_DR1:
@@ -1246,7 +1263,8 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
         case UC_X86_REG_DR6:
         case UC_X86_REG_DR7:
             CHECK_REG_TYPE(uint32_t);
-            cpu_x86_write_dr(env, regid - UC_X86_REG_DR0, *(uint32_t *)value);
+            cpu_x86_write_dr(env, regid - UC_X86_REG_DR0,
+                             (uint32_t)ldl_he_p(value));
             break;
         case UC_X86_REG_EIP:
             CHECK_REG_TYPE(uint32_t);
@@ -1260,73 +1278,65 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
             break;
         case UC_X86_REG_CS:
             CHECK_REG_TYPE(uint16_t);
-            ret = x86_load_seg_from_api(env, R_CS, *(uint16_t *)value);
+            ret = x86_load_seg_from_api(env, R_CS, lduw_he_p(value));
             if (ret) {
                 return ret;
             }
             break;
         case UC_X86_REG_DS:
             CHECK_REG_TYPE(uint16_t);
-            ret = x86_load_seg_from_api(env, R_DS, *(uint16_t *)value);
+            ret = x86_load_seg_from_api(env, R_DS, lduw_he_p(value));
             if (ret) {
                 return ret;
             }
             break;
         case UC_X86_REG_SS:
             CHECK_REG_TYPE(uint16_t);
-            ret = x86_load_seg_from_api(env, R_SS, *(uint16_t *)value);
+            ret = x86_load_seg_from_api(env, R_SS, lduw_he_p(value));
             if (ret) {
                 return ret;
             }
             break;
         case UC_X86_REG_ES:
             CHECK_REG_TYPE(uint16_t);
-            ret = x86_load_seg_from_api(env, R_ES, *(uint16_t *)value);
+            ret = x86_load_seg_from_api(env, R_ES, lduw_he_p(value));
             if (ret) {
                 return ret;
             }
             break;
         case UC_X86_REG_FS:
             CHECK_REG_TYPE(uint16_t);
-            ret = x86_load_seg_from_api(env, R_FS, *(uint16_t *)value);
+            ret = x86_load_seg_from_api(env, R_FS, lduw_he_p(value));
             if (ret) {
                 return ret;
             }
             break;
         case UC_X86_REG_GS:
             CHECK_REG_TYPE(uint16_t);
-            ret = x86_load_seg_from_api(env, R_GS, *(uint16_t *)value);
+            ret = x86_load_seg_from_api(env, R_GS, lduw_he_p(value));
             if (ret) {
                 return ret;
             }
             break;
         case UC_X86_REG_IDTR:
             CHECK_REG_TYPE(uc_x86_mmr);
-            env->idt.limit = (uint16_t)((uc_x86_mmr *)value)->limit;
-            env->idt.base = (uint32_t)((uc_x86_mmr *)value)->base;
+            x86_mmr_write(&env->idt, value, mode, true);
             break;
         case UC_X86_REG_GDTR:
             CHECK_REG_TYPE(uc_x86_mmr);
-            env->gdt.limit = (uint16_t)((uc_x86_mmr *)value)->limit;
-            env->gdt.base = (uint32_t)((uc_x86_mmr *)value)->base;
+            x86_mmr_write(&env->gdt, value, mode, true);
             break;
         case UC_X86_REG_LDTR:
             CHECK_REG_TYPE(uc_x86_mmr);
-            env->ldt.limit = ((uc_x86_mmr *)value)->limit;
-            env->ldt.base = (uint32_t)((uc_x86_mmr *)value)->base;
-            env->ldt.selector = (uint16_t)((uc_x86_mmr *)value)->selector;
-            env->ldt.flags = ((uc_x86_mmr *)value)->flags;
+            x86_mmr_write(&env->ldt, value, mode, false);
             break;
         case UC_X86_REG_TR:
             CHECK_REG_TYPE(uc_x86_mmr);
-            env->tr.limit = ((uc_x86_mmr *)value)->limit;
-            env->tr.base = (uint32_t)((uc_x86_mmr *)value)->base;
-            env->tr.selector = (uint16_t)((uc_x86_mmr *)value)->selector;
-            env->tr.flags = ((uc_x86_mmr *)value)->flags;
+            x86_mmr_write(&env->tr, value, mode, false);
             break;
         case UC_X86_REG_MSR:
             CHECK_REG_TYPE(uc_x86_msr);
-            if (!x86_msr_write(env, (uc_x86_msr *)value)) {
+            if (!x86_msr_write(env, value)) {
                 return UC_ERR_ARG;
             }
             break;
@@ -1375,35 +1385,35 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
         case UC_X86_REG_R30:
         case UC_X86_REG_R31:
             CHECK_REG_TYPE(uint64_t);
-            env->apx_regs[regid - UC_X86_REG_R16] = *(const uint64_t *)value;
+            env->apx_regs[regid - UC_X86_REG_R16] = ldq_he_p(value);
             env->xstate_bv |= XSTATE_APX_MASK;
             break;
         case UC_X86_REG_CR0:
             CHECK_REG_TYPE(uint64_t);
-            cpu_x86_update_cr0(env, (*(uint64_t *)value) & 0xFFFFFFFF);
+            cpu_x86_update_cr0(env, ldq_he_p(value) & 0xFFFFFFFF);
             goto write_cr64;
         case UC_X86_REG_CR1:
         case UC_X86_REG_CR2:
             CHECK_REG_TYPE(uint64_t);
         write_cr64:
-            env->cr[regid - UC_X86_REG_CR0] = *(uint64_t *)value;
+            env->cr[regid - UC_X86_REG_CR0] = ldq_he_p(value);
             break;
         case UC_X86_REG_CR3:
             CHECK_REG_TYPE(uint64_t);
-            cpu_x86_update_cr3(env, (*(uint64_t *)value) & 0xFFFFFFFF);
+            cpu_x86_update_cr3(env, ldq_he_p(value) & 0xFFFFFFFF);
             goto write_cr64;
         case UC_X86_REG_CR4:
             CHECK_REG_TYPE(uint64_t);
-            cpu_x86_update_cr4(env, (*(uint64_t *)value) & 0xFFFFFFFF);
+            cpu_x86_update_cr4(env, ldq_he_p(value) & 0xFFFFFFFF);
             goto write_cr64;
         case UC_X86_REG_CR8:
             /* The task priority, where MOV to and from CR8 keeps it: four
              * bits, as for the instruction. */
             CHECK_REG_TYPE(uint64_t);
-            if (*(uint64_t *)value & ~(uint64_t)0x0f) {
+            if (ldq_he_p(value) & ~(uint64_t)0x0f) {
                 return UC_ERR_ARG;
             }
-            env->v_tpr = env->v_intr_tpr = *(uint64_t *)value;
+            env->v_tpr = env->v_intr_tpr = ldq_he_p(value);
             break;
         case UC_X86_REG_DR0:
         case UC_X86_REG_DR1:
@@ -1414,7 +1424,7 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
         case UC_X86_REG_DR6:
         case UC_X86_REG_DR7:
             CHECK_REG_TYPE(uint64_t);
-            cpu_x86_write_dr(env, regid - UC_X86_REG_DR0, *(uint64_t *)value);
+            cpu_x86_write_dr(env, regid - UC_X86_REG_DR0, ldq_he_p(value));
             break;
         case UC_X86_REG_RIP:
             CHECK_REG_TYPE(uint64_t);
@@ -1433,61 +1443,53 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
             break;
         case UC_X86_REG_CS:
             CHECK_REG_TYPE(uint16_t);
-            env->segs[R_CS].selector = *(uint16_t *)value;
+            env->segs[R_CS].selector = lduw_he_p(value);
             break;
         case UC_X86_REG_DS:
             CHECK_REG_TYPE(uint16_t);
-            env->segs[R_DS].selector = *(uint16_t *)value;
+            env->segs[R_DS].selector = lduw_he_p(value);
             break;
         case UC_X86_REG_SS:
             CHECK_REG_TYPE(uint16_t);
-            env->segs[R_SS].selector = *(uint16_t *)value;
+            env->segs[R_SS].selector = lduw_he_p(value);
             break;
         case UC_X86_REG_ES:
             CHECK_REG_TYPE(uint16_t);
-            env->segs[R_ES].selector = *(uint16_t *)value;
+            env->segs[R_ES].selector = lduw_he_p(value);
             break;
         case UC_X86_REG_FS:
             CHECK_REG_TYPE(uint16_t);
-            ret = x86_load_seg_from_api(env, R_FS, *(uint16_t *)value);
+            ret = x86_load_seg_from_api(env, R_FS, lduw_he_p(value));
             if (ret) {
                 return ret;
             }
             break;
         case UC_X86_REG_GS:
             CHECK_REG_TYPE(uint16_t);
-            ret = x86_load_seg_from_api(env, R_GS, *(uint16_t *)value);
+            ret = x86_load_seg_from_api(env, R_GS, lduw_he_p(value));
             if (ret) {
                 return ret;
             }
             break;
         case UC_X86_REG_IDTR:
             CHECK_REG_TYPE(uc_x86_mmr);
-            env->idt.limit = (uint16_t)((uc_x86_mmr *)value)->limit;
-            env->idt.base = ((uc_x86_mmr *)value)->base;
+            x86_mmr_write(&env->idt, value, mode, true);
             break;
         case UC_X86_REG_GDTR:
             CHECK_REG_TYPE(uc_x86_mmr);
-            env->gdt.limit = (uint16_t)((uc_x86_mmr *)value)->limit;
-            env->gdt.base = ((uc_x86_mmr *)value)->base;
+            x86_mmr_write(&env->gdt, value, mode, true);
             break;
         case UC_X86_REG_LDTR:
             CHECK_REG_TYPE(uc_x86_mmr);
-            env->ldt.limit = ((uc_x86_mmr *)value)->limit;
-            env->ldt.base = ((uc_x86_mmr *)value)->base;
-            env->ldt.selector = (uint16_t)((uc_x86_mmr *)value)->selector;
-            env->ldt.flags = ((uc_x86_mmr *)value)->flags;
+            x86_mmr_write(&env->ldt, value, mode, false);
             break;
         case UC_X86_REG_TR:
             CHECK_REG_TYPE(uc_x86_mmr);
-            env->tr.limit = ((uc_x86_mmr *)value)->limit;
-            env->tr.base = ((uc_x86_mmr *)value)->base;
-            env->tr.selector = (uint16_t)((uc_x86_mmr *)value)->selector;
-            env->tr.flags = ((uc_x86_mmr *)value)->flags;
+            x86_mmr_write(&env->tr, value, mode, false);
             break;
         case UC_X86_REG_MSR:
             CHECK_REG_TYPE(uc_x86_msr);
-            if (!x86_msr_write(env, (uc_x86_msr *)value)) {
+            if (!x86_msr_write(env, value)) {
                 return UC_ERR_ARG;
             }
             break;
