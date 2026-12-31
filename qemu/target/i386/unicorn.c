@@ -1,5 +1,6 @@
 /* Unicorn Emulator Engine */
-/* Modified by NeverD contributors, 2026-12-31: physical x87 transfers. */
+/* Modified by NeverD contributors, 2026-12-31: physical x87 transfers and
+ * checked x86 batches. */
 /* Modified by NeverD contributors, 2026-12-31: share x86 register
  * transfers between scalar and batch access. */
 /* Modified by NeverD contributors, 2026-12-31: MMX register access. */
@@ -1961,6 +1962,104 @@ uc_err x86_write_batch(struct uc_struct *uc, const int *regs,
         return x86_batch(env, UC_MODE_64, regs, vals, count, true, setpc);
     }
     return x86_legacy_batch(uc, regs, vals, count, true, setpc);
+}
+
+/* A capacity can overlap a register value. Check and update it just
+ * before accessing that value, including in a leading run of GPRs. */
+static inline QEMU_ALWAYS_INLINE uc_err
+x86_checked_batch(struct uc_struct *uc, const int *regs, void *const *dst,
+                  const void *const *src, size_t *sizes, int count,
+                  bool write, int *setpc)
+{
+    CPUX86State *env = uc->cpu->env_ptr;
+    int mode = uc->mode;
+    uc_err ret = UC_ERR_OK;
+    int i = 0;
+
+    if (unlikely(count > 0 && !sizes)) {
+        return UC_ERR_ARG;
+    }
+#ifdef TARGET_X86_64
+    if (mode == UC_MODE_64) {
+        for (; i < count; ++i) {
+            const X86GprView *view = gpr_view(UC_MODE_64, regs[i]);
+            size_t *size = sizes + i;
+
+            if (!view || view->bytes != sizeof(uint64_t)) {
+                break;
+            }
+            CHECK_REG_TYPE(uint64_t);
+            if (write) {
+                env->regs[view->index] = ldq_he_p(src[i]);
+            } else {
+                stq_he_p(dst[i], env->regs[view->index]);
+            }
+        }
+    }
+#endif
+    if (mode == UC_MODE_16 || mode == UC_MODE_32) {
+        for (; i < count; ++i) {
+            const X86GprView *view = gpr_view(UC_MODE_32, regs[i]);
+            size_t *size = sizes + i;
+
+            if (!view || view->bytes != sizeof(uint32_t)) {
+                break;
+            }
+            CHECK_REG_TYPE(uint32_t);
+            if (write) {
+                env->regs[view->index] = (uint32_t)ldl_he_p(src[i]);
+            } else {
+                stl_he_p(dst[i], env->regs[view->index]);
+            }
+        }
+    }
+
+    for (; i < count; ++i) {
+        unsigned id = regs[i];
+
+        if (id - UC_X86_REG_FP0 <= UC_X86_REG_FP7 - UC_X86_REG_FP0) {
+            ret = x86_transfer_fp(env, id, write ? NULL : dst[i],
+                                  write ? src[i] : NULL, sizes + i, write);
+            if (ret) {
+                break;
+            }
+            continue;
+        }
+#ifdef TARGET_X86_64
+        if (mode == UC_MODE_64) {
+            ret = write ? x86_write_state(env, UC_MODE_64, id, src[i],
+                                          sizes + i)
+                        : x86_read_state(env, UC_MODE_64, id, dst[i],
+                                         sizes + i);
+            if (ret == UC_ERR_OK) {
+                continue;
+            }
+            if (ret != UC_ERR_ARG) {
+                break;
+            }
+        }
+#endif
+        ret = write ? x86_write_value(env, mode, id, src[i], sizes + i,
+                                      setpc)
+                    : x86_read_value(env, mode, id, dst[i], sizes + i);
+        if (ret) {
+            break;
+        }
+    }
+    return ret;
+}
+
+uc_err x86_read_batch2(struct uc_struct *uc, const int *regs,
+                       void *const *vals, size_t *sizes, int count)
+{
+    return x86_checked_batch(uc, regs, vals, NULL, sizes, count, false, NULL);
+}
+
+uc_err x86_write_batch2(struct uc_struct *uc, const int *regs,
+                        const void *const *vals, size_t *sizes, int count,
+                        int *setpc)
+{
+    return x86_checked_batch(uc, regs, NULL, vals, sizes, count, true, setpc);
 }
 
 static bool x86_stop_interrupt(struct uc_struct *uc, int intno)
