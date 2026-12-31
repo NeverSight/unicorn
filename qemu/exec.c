@@ -15,7 +15,8 @@
  *  snapshot holds.
  *  Modified by NeverD contributors, 2026-12-29: snapshot copies and the
  *  visibility of host edits to running code.
- *  Modified by NeverD contributors, 2026-12-31: section lookups.
+ *  Modified by NeverD contributors, 2026-12-31: section lookups and
+ *  host writes to RAM.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1965,6 +1966,13 @@ static void invalidate_host_write(struct uc_struct *uc, MemoryRegion *mr,
     mmap_unlock();
 }
 
+static inline void write_ram(struct uc_struct *uc, MemoryRegion *mr,
+                             uint8_t *dst, const uint8_t *buf, hwaddr len)
+{
+    memcpy(dst, buf, len);
+    invalidate_host_write(uc, mr, (uintptr_t)dst, len);
+}
+
 /* A device's callback may change the map of memory, so the part of an access
  * that is left goes to what is there then. */
 static MemTxResult
@@ -1993,8 +2001,7 @@ address_space_write_continue(AddressSpace *as, hwaddr addr, MemTxAttrs attrs,
         } else {
             /* RAM case */
             ram_ptr = qemu_ram_ptr_length(uc, mr->ram_block, addr1, &l, false);
-            memcpy(ram_ptr, buf, l);
-            invalidate_host_write(uc, mr, (uintptr_t)ram_ptr, l);
+            write_ram(uc, mr, ram_ptr, buf, l);
         }
 
         if (release_lock) {
@@ -2026,7 +2033,14 @@ static bool write_mapped_memory(AddressSpace *as, MemoryRegion *mr,
     hwaddr offset, l = len;
 
     if (mr->ram && mr->container == as->root && !as->uc->snapshot_level) {
+        uint8_t *dst;
+
         offset = addr - mr->addr;
+        dst = qemu_ram_ptr_length(as->uc, mr->ram_block, offset, &l, false);
+        if (l == len) {
+            write_ram(as->uc, mr, dst, buf, len);
+            return true;
+        }
     } else {
         mr = address_space_translate(as, addr, &offset, &l, true, attrs);
     }
