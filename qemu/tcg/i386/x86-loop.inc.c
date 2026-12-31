@@ -2,6 +2,7 @@
  * Lower guarded x86 countdown loops in the x86-64 TCG backend.
  * Copyright (c) 2026 NeverD contributors
  */
+/* Modified by NeverD contributors, 2026-12-31: CL shifts in loops. */
 #include "scalar-loop.h"
 
 /* BT of a register with a constant bit number. */
@@ -509,6 +510,52 @@ static void tcg_out_loop_account(TCGContext *s, const X86ScalarInsn *latch,
 #include "x86-link.inc.c"
 #include "x86-countdown.inc.c"
 
+/* The planner permits no flag consumer of a CL shift except for the
+ * carry kept by a DEC latch. Leave that path to the ordinary shift:
+ * a zero count must propagate the carry from before the instruction. */
+static bool tcg_out_loop_shift(TCGContext *s, const X86ScalarLoop *loop,
+                               const TCGReg *regs, unsigned *index)
+{
+    unsigned i = *index;
+    const X86ScalarInsn *op = &loop->ops[i];
+    const X86ScalarInsn *mov = NULL;
+    int opc;
+
+    /* Take a register copy as the input of the three-operand shift.
+     * A copy to ECX also writes the count, so keep it separate. */
+    if (op->op == SC_MOV) {
+        if (op->immediate || op->dst == R_ECX || i + 1 >= loop->body ||
+            (loop->joins & (1u << (i + 1)))) {
+            return false;
+        }
+        mov = op;
+        op = &loop->ops[++i];
+    }
+    switch (op->op) {
+    case SC_SHL_CL:
+        opc = OPC_SHLX;
+        break;
+    case SC_SHR_CL:
+        opc = OPC_SHRX;
+        break;
+    case SC_SAR_CL:
+        opc = OPC_SARX;
+        break;
+    default:
+        return false;
+    }
+    if ((loop->carry_kept & (1u << i)) ||
+        (mov && (mov->dst != op->dst || mov->wide != op->wide))) {
+        return false;
+    }
+
+    tcg_debug_assert(regs[R_ECX] == TCG_REG_RCX);
+    tcg_out_vex_modrm(s, opc | (op->wide ? P_REXW : 0), regs[op->dst],
+                      regs[R_ECX], regs[mov ? mov->src : op->dst]);
+    *index = i;
+    return true;
+}
+
 static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
 {
     static const TCGReg available[] = {
@@ -760,6 +807,10 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         if (loop.joins & (1u << i)) {
             tcg_out_label(s, join, s->code_ptr);
             join = NULL;
+        }
+        if (have_bmi2 && loop.count_cl &&
+            tcg_out_loop_shift(s, &loop, regs, &i)) {
+            continue;
         }
         if (loop.ops[i].op == SC_JCC) {
             join = gen_new_label(s);
