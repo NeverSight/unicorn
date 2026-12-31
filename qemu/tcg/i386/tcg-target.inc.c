@@ -19,6 +19,8 @@
  * are written at once.
  * Modified by NeverD contributors, 2026-12-30: emit a single LEA for an
  * indexed address.
+ * Modified by NeverD contributors, 2026-12-31: broadcast full 32-bit
+ * constants on 32-bit hosts.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -1071,7 +1073,7 @@ static void tcg_out_dupi_vec(TCGContext *s, TCGType type,
         new_pool_label(s, arg, R_386_PC32, s->code_ptr - 4, -4);
     } else {
         if (have_avx2) {
-            tcg_out_vex_modrm_pool(s, OPC_VPBROADCASTW + vex_l, ret);
+            tcg_out_vex_modrm_pool(s, OPC_VPBROADCASTD + vex_l, ret);
         } else {
             tcg_out_vex_modrm_pool(s, OPC_VBROADCASTSS, ret);
         }
