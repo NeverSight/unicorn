@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-31: ordered vector batches. */
 /* Modified by NeverD contributors, 2026-12-31: ordered AArch64 batch sizes. */
 /* Modified by NeverD contributors, 2026-12-19: match the public hook ABI. */
 /* Modified by NeverD contributors, 2026-12-23: register access in a context. */
@@ -1363,6 +1364,60 @@ static void test_arm64_batch_read_sizes(void)
     OK(uc_close(uc));
 }
 
+/* The first Q result replaces four more Q IDs. Honor the new IDs even
+ * if a transfer stays in the same register bank. */
+static void test_arm64_batch_vector_ids(void)
+{
+    uc_engine *uc;
+    int next[] = {UC_ARM64_REG_Q31, UC_ARM64_REG_V31, UC_ARM64_REG_X30,
+                  UC_ARM64_REG_Q31};
+    int regs[] = {UC_ARM64_REG_Q0, UC_ARM64_REG_Q1, UC_ARM64_REG_Q2,
+                  UC_ARM64_REG_Q3, UC_ARM64_REG_Q4};
+    uint64_t vec[2] = {0x123456789abcdef0ULL, 0xcafebabefeedfaceULL};
+    uint64_t x = 0x11445566ffff2222ULL;
+    uint64_t got[4][2] = {0};
+    void *out[] = {regs + 1, got[0], got[1], got[2], got[3]};
+
+    OK(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
+    OK(uc_reg_write(uc, UC_ARM64_REG_Q0, next));
+    OK(uc_reg_write(uc, UC_ARM64_REG_V31, vec));
+    OK(uc_reg_write(uc, UC_ARM64_REG_X30, &x));
+    OK(uc_reg_read_batch(uc, regs, out, 5));
+    TEST_CHECK(!memcmp(regs + 1, next, sizeof(next)));
+    TEST_CHECK(!memcmp(got[0], vec, sizeof(vec)));
+    TEST_CHECK(!memcmp(got[1], vec, sizeof(vec)));
+    TEST_CHECK(got[2][0] == x && got[2][1] == 0);
+    TEST_CHECK(!memcmp(got[3], vec, sizeof(vec)));
+    OK(uc_close(uc));
+}
+
+/* The second Q uses the size array as input. Both widths must already
+ * be updated. A short third write must leave both vectors intact. */
+static void test_arm64_batch_vector_sizes(void)
+{
+    uc_engine *uc;
+    int regs[] = {UC_ARM64_REG_Q0, UC_ARM64_REG_Q31, UC_ARM64_REG_Q0,
+                  UC_ARM64_REG_V31};
+    uint64_t vec[4] = {0x8899889988998899ULL, 0x55aa55aa55aa55aaULL};
+    uint64_t zero[4] = {0}, got[2] = {0};
+    size_t sizes[sizeof(vec) / sizeof(size_t)] = {
+        sizeof(vec), sizeof(vec), sizeof(got) - 1, sizeof(zero)};
+    const void *values[] = {vec, sizes, zero, zero};
+
+    OK(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
+    OK(uc_reg_write_batch2(uc, NULL, NULL, NULL, 0));
+    OK(uc_reg_write_batch2(uc, NULL, NULL, NULL, -1));
+    uc_assert_err(UC_ERR_OVERFLOW,
+                  uc_reg_write_batch2(uc, regs, values, sizes, 4));
+    TEST_CHECK(sizes[0] == sizeof(got) && sizes[1] == sizeof(got));
+    TEST_CHECK(sizes[2] == sizeof(got) - 1 && sizes[3] == sizeof(zero));
+    OK(uc_reg_read(uc, UC_ARM64_REG_V0, got));
+    TEST_CHECK(!memcmp(got, vec, sizeof(got)));
+    OK(uc_reg_read(uc, UC_ARM64_REG_V31, got));
+    TEST_CHECK(!memcmp(got, sizes, sizeof(got)));
+    OK(uc_close(uc));
+}
+
 static void test_arm64_context_cp_reg(void)
 {
     uc_engine *uc;
@@ -1567,6 +1622,8 @@ TEST_LIST = {{"test_arm64_context_regs", test_arm64_context_regs},
              {"test_arm64_batch_reads", test_arm64_batch_reads},
              {"test_arm64_batch_read_sizes", test_arm64_batch_read_sizes},
              {"test_arm64_batch_writes", test_arm64_batch_writes},
+             {"test_arm64_batch_vector_ids", test_arm64_batch_vector_ids},
+             {"test_arm64_batch_vector_sizes", test_arm64_batch_vector_sizes},
              {"test_arm64_context_cp_reg", test_arm64_context_cp_reg},
              {"test_arm64_rdm_accumulator", test_arm64_rdm_accumulator},
              {NULL, NULL}};
