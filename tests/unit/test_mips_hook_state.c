@@ -1,6 +1,7 @@
+/* Modified by NeverD contributors, 2026-12-30: guest byte order. */
 /* Original MIPS callback state regression, NeverD contributors, 2026-12-22.
  * Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_guest_values.h"
 
 /* A memory or TLB fill callback on an access in a branch delay slot sees
  * the instruction's state, but the block goes on with its own: the branch
@@ -73,8 +74,8 @@ static uc_engine *open_code(const uint32_t *code, size_t size, seen *s,
     }
     OK(uc_mem_map(uc, CODE, 0x1000, UC_PROT_ALL));
     OK(uc_mem_map(uc, DATA, 0x1000, UC_PROT_ALL));
-    OK(uc_mem_write(uc, CODE, code, size));
-    OK(uc_mem_write(uc, DATA, &word, sizeof(word)));
+    guest_write_le_words(uc, CODE, code, size / sizeof(*code));
+    guest_write_le32(uc, DATA, word);
     OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_interrupt, s, 1, 0));
     return uc;
 }
@@ -119,7 +120,7 @@ static void test_write_hook_in_delay_slot(void)
     OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE, on_access, &s, DATA,
                    DATA + 0xfff));
     check_run(uc, &s, 1);
-    OK(uc_mem_read(uc, DATA, &word, sizeof(word)));
+    word = guest_read_le32(uc, DATA);
     TEST_CHECK(word == DATA);
     OK(uc_close(uc));
 }

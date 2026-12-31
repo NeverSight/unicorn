@@ -1,6 +1,8 @@
+/* Modified by NeverD contributors, 2026-12-30: code and register widths. */
 /* Original MIPS MSA register access regression, NeverD contributors,
  * 2026-12-23. Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_guest_values.h"
+#include "test_word.h"
 
 static const uint64_t code_start = 0x10000;
 
@@ -16,16 +18,17 @@ static uc_engine *open_msa_on(uc_mode mode, int cpu)
         0x000000c0, /* ehb */
     };
     uc_engine *uc;
-    uint64_t status = 0;
+    uint64_t status;
 
     OK(uc_open(UC_ARCH_MIPS, mode | UC_MODE_LITTLE_ENDIAN, &uc));
     OK(uc_ctl_set_cpu_model(uc, cpu));
     OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
-    OK(uc_mem_write(uc, code_start, setup, sizeof(setup)));
+    guest_write_le_words(uc, code_start, setup,
+                         sizeof(setup) / sizeof(*setup));
     OK(uc_emu_start(uc, code_start, code_start + sizeof(setup), 0, 0));
-    OK(uc_reg_read(uc, UC_MIPS_REG_CP0_STATUS, &status));
+    status = read_word(uc, UC_MIPS_REG_CP0_STATUS);
     status |= (1u << 29) | (1u << 26);
-    OK(uc_reg_write(uc, UC_MIPS_REG_CP0_STATUS, &status));
+    write_word(uc, UC_MIPS_REG_CP0_STATUS, status, mode & UC_MODE_MIPS64);
     return uc;
 }
 
@@ -36,7 +39,7 @@ static uc_engine *open_msa(void)
 
 static void run(uc_engine *uc, uint32_t insn)
 {
-    OK(uc_mem_write(uc, code_start + 0x100, &insn, sizeof(insn)));
+    guest_write_le32(uc, code_start + 0x100, insn);
     OK(uc_emu_start(uc, code_start + 0x100, code_start + 0x104, 0, 0));
 }
 

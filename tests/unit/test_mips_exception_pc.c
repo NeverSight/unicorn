@@ -1,6 +1,7 @@
+/* Modified by NeverD contributors, 2026-12-30: guest byte order. */
 /* Original MIPS exception PC regression, NeverD contributors, 2026-12-23.
  * Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_guest_values.h"
 
 /* After an exception reaches the interrupt hooks, the PC of a system call
  * is that of the next instruction, so the hook can emulate it and resume.
@@ -97,8 +98,8 @@ static void test_mips_handled_access(void)
 
         OK(uc_open(UC_ARCH_MIPS, UC_MODE_MIPS32 | UC_MODE_LITTLE_ENDIAN, &uc));
         OK(uc_mem_map(uc, code_start, 0x2000, UC_PROT_ALL));
-        OK(uc_mem_write(uc, code_start, insns[store], sizeof(insns[store])));
-        OK(uc_mem_write(uc, good, &word, sizeof(word)));
+        guest_write_le_words(uc, code_start, insns[store], 2);
+        guest_write_le32(uc, good, word);
         OK(uc_reg_write(uc, UC_MIPS_REG_A0, &bases[b].base));
         OK(uc_reg_write(uc, UC_MIPS_REG_T0, &value));
         if (hooked) {
@@ -109,7 +110,7 @@ static void test_mips_handled_access(void)
         err = uc_emu_start(uc, code_start, code_start + 8, 0, 0);
         OK(uc_reg_read(uc, UC_MIPS_REG_T0, &t0));
         OK(uc_reg_read(uc, UC_MIPS_REG_T1, &t1));
-        OK(uc_mem_read(uc, good, &memory, sizeof(memory)));
+        memory = guest_read_le32(uc, good);
         TEST_CHECK(err == want);
         TEST_MSG("%s %08x, %s: %s", store ? "sw" : "lw", bases[b].base,
                  hooked ? "hooked" : "not hooked", uc_strerror(err));
