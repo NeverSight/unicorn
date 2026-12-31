@@ -1,6 +1,7 @@
 /* Original ARM NEON decoding regression, NeverD contributors, 2026-12-23.
  * Licensed under the same terms as the Unicorn unit tests. */
 /* Modified by NeverD contributors, 2026-12-30: little-endian guest bytes. */
+/* Modified by NeverD contributors, 2026-12-31: NEON register offsets. */
 #include "test_arm_values.h"
 
 static const uint64_t code_start = 0x10000;
@@ -58,6 +59,61 @@ static void test_arm_neon_vmul_float_op(void)
     TEST_CHECK(!undefined(0xf2670d9e)); /* vmls.f32 d16, d23, d14 */
 }
 
+/* Keep untouched D registers next to the destinations. The low word of
+ * a D register is not always the start of the register in host memory. */
+static void test_arm_neon_register_offsets(void)
+{
+    const uint32_t code[] = {
+        0xf4a01c6f, /* vld1.16 {d1[], d2[]}, [r0] */
+        0xf281445f, /* vmov.i32 q2, #0x1f0000 */
+        0xeec71b10, /* vdup.8 d7, r1 */
+        0xf3baac62, /* vdup.16 q5, d18[2] */
+        0xf22ed80f, /* vadd.i32 d13, d14, d15 */
+        0xf4e0004f, /* vld1.8 {d16[2]}, [r0] */
+        0xf4c2144f, /* vst1.16 {d17[1]}, [r2] */
+        0xf4e04c8f, /* vld1.32 {d20[]}, [r0] */
+    };
+    const uint32_t cpacr = 0xf << 20, fpexc = 0x40000000;
+    const uint32_t data = (uint32_t)code_start + 0x800;
+    const uint32_t value = 0xad, store = data + 4;
+    uint64_t expected[22], actual;
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_ARM, UC_MODE_ARM, &uc));
+    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_A15));
+    OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
+    arm_write_words(uc, code_start, code, sizeof(code) / sizeof(code[0]));
+    arm_write_le64(uc, data, UINT64_C(0xaabbccdd89abcdef));
+    OK(uc_reg_write(uc, UC_ARM_REG_C1_C0_2, &cpacr));
+    OK(uc_reg_write(uc, UC_ARM_REG_FPEXC, &fpexc));
+    OK(uc_reg_write(uc, UC_ARM_REG_R0, &data));
+    OK(uc_reg_write(uc, UC_ARM_REG_R1, &value));
+    OK(uc_reg_write(uc, UC_ARM_REG_R2, &store));
+    for (unsigned i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
+        expected[i] = UINT64_C(0x1122334455667788) + i;
+        OK(uc_reg_write(uc, UC_ARM_REG_D0 + i, &expected[i]));
+    }
+
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code), 0, 0));
+
+    expected[1] = expected[2] = UINT64_C(0xcdefcdefcdefcdef);
+    expected[4] = expected[5] = UINT64_C(0x001f0000001f0000);
+    expected[7] = UINT64_C(0xadadadadadadadad);
+    expected[10] = expected[11] = UINT64_C(0x3344334433443344);
+    expected[13] = UINT64_C(0x22446688aaccef2d);
+    expected[16] = UINT64_C(0x1122334455ef7798);
+    expected[20] = UINT64_C(0x89abcdef89abcdef);
+    for (unsigned i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
+        OK(uc_reg_read(uc, UC_ARM_REG_D0 + i, &actual));
+        TEST_CHECK(actual == expected[i]);
+        TEST_MSG("d%u", i);
+    }
+    TEST_CHECK(arm_read_le64(uc, data) == UINT64_C(0xaabb556689abcdef));
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {{"test_arm_neon_vqdmull_u", test_arm_neon_vqdmull_u},
              {"test_arm_neon_vmul_float_op", test_arm_neon_vmul_float_op},
+             {"test_arm_neon_register_offsets",
+              test_arm_neon_register_offsets},
              {NULL, NULL}};
