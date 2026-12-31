@@ -1,4 +1,5 @@
 /* Unicorn Emulator Engine */
+/* Modified by NeverD contributors, 2026-12-31: physical x87 transfers. */
 /* Modified by NeverD contributors, 2026-12-31: share x86 register
  * transfers between scalar and batch access. */
 /* Modified by NeverD contributors, 2026-12-31: MMX register access. */
@@ -888,6 +889,22 @@ x86_read_special(CPUX86State *env, int mode, unsigned regid,
 }
 
 static inline QEMU_ALWAYS_INLINE uc_err
+x86_transfer_fp(CPUX86State *env, unsigned id, void *dst, const void *src,
+                size_t *size, bool write)
+{
+    void *fp = &env->fpregs[id - UC_X86_REG_FP0].d;
+    uc_err ret;
+
+    CHECK_REG_TYPE(char[X86_FP_BYTES]);
+    if (write) {
+        memcpy(fp, src, X86_FP_BYTES);
+    } else {
+        memcpy(dst, fp, X86_FP_BYTES);
+    }
+    return ret;
+}
+
+static inline QEMU_ALWAYS_INLINE uc_err
 x86_read_value(CPUX86State *env, int mode, unsigned regid, void *value,
                size_t *capacity)
 {
@@ -975,9 +992,7 @@ x86_read_value(CPUX86State *env, int mode, unsigned regid, void *value,
     }
 
     if (regid - UC_X86_REG_FP0 <= UC_X86_REG_FP7 - UC_X86_REG_FP0) {
-        CHECK_REG_TYPE(char[X86_FP_BYTES]);
-        memcpy(value, &env->fpregs[regid - UC_X86_REG_FP0].d, X86_FP_BYTES);
-        return ret;
+        return x86_transfer_fp(env, regid, value, NULL, size, false);
     }
 
     unsigned index;
@@ -1662,9 +1677,7 @@ x86_write_value(CPUX86State *env, int mode, unsigned regid, const void *value,
     }
 
     if (regid - UC_X86_REG_FP0 <= UC_X86_REG_FP7 - UC_X86_REG_FP0) {
-        CHECK_REG_TYPE(char[X86_FP_BYTES]);
-        memcpy(&env->fpregs[regid - UC_X86_REG_FP0].d, value, X86_FP_BYTES);
-        return ret;
+        return x86_transfer_fp(env, regid, NULL, value, size, true);
     }
 
     unsigned index;
@@ -1824,13 +1837,10 @@ x86_batch_field(CPUX86State *env, unsigned id, void *value, bool write)
         return true;
     }
     if (id - UC_X86_REG_FP0 <= UC_X86_REG_FP7 - UC_X86_REG_FP0) {
-        void *fp = &env->fpregs[id - UC_X86_REG_FP0].d;
-        if (write) {
-            memcpy(fp, value, X86_FP_BYTES);
-        } else {
-            memcpy(value, fp, X86_FP_BYTES);
-        }
-        return true;
+        size_t capacity = SIZE_MAX;
+
+        return x86_transfer_fp(env, id, value, value, &capacity, write) ==
+               UC_ERR_OK;
     }
     const X86GprView *view = gpr_view(UC_MODE_64, id);
 
