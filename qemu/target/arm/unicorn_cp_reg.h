@@ -3,6 +3,8 @@
  * Include after the target's cpu.h.
  * Copyright (c) 2026 NeverD contributors
  */
+/* Modified by NeverD contributors, 2026-12-31:
+ * avoid rebuilding an empty set of breakpoints on context restore. */
 #ifndef UC_ARM_CP_REG_H
 #define UC_ARM_CP_REG_H
 
@@ -28,6 +30,23 @@ static inline bool uc_arm_cp_reg_writable(const ARMCPRegInfo *ri)
         return false;
     }
     return ri->raw_writefn || ri->writefn || ri->fieldoffset;
+}
+
+/* The breakpoint list and its handles belong to the live CPU. A restore
+ * can add the first breakpoint or remove the last one. When the list is
+ * empty and no restored control enables a breakpoint, there is no work. */
+static inline void uc_arm_restore_breakpoints(ARMCPU *cpu)
+{
+    const CPUARMState *env = &cpu->env;
+    uint64_t controls = 0;
+
+    for (size_t i = 0; i < ARRAY_SIZE(env->cp15.dbgbcr); i++) {
+        controls |= env->cp15.dbgbcr[i];
+    }
+    /* Bit zero is the enable bit in each DBGBCR. */
+    if (!QTAILQ_EMPTY(&CPU(cpu)->breakpoints) || (controls & 1)) {
+        hw_breakpoint_update_all(cpu);
+    }
 }
 
 /* The registers of the breakpoints and the watchpoints. */

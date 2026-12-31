@@ -16,7 +16,7 @@
  * live AArch64 register writes and reads, including CPACR_EL1 width. */
 
 /* Modified by NeverD contributors, 2026-12-31:
- * skip unused SVE state in repeated context transfers. */
+ * skip unused SVE state and empty breakpoint lists on context transfers. */
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
 #include "sysemu/cpus.h"
@@ -778,10 +778,7 @@ static uc_err arm64_context_restore(struct uc_struct *uc, uc_context *context)
         tlb_flush(uc->cpu);
     }
 
-    // The restored debug registers may enable different hardware breakpoints
-    // than the ones currently inserted, so rebuild them like QEMU does after
-    // loading a VM state.
-    hw_breakpoint_update_all(cpu);
+    uc_arm_restore_breakpoints(cpu);
     /* for context register writes, which leave the hflags */
     arm_rebuild_hflags(env);
     return UC_ERR_OK;

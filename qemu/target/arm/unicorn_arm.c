@@ -17,6 +17,8 @@
 /* Modified by NeverD contributors, 2026-12-30: packed register buffers and
  * coprocessor input descriptors. */
 
+/* Modified by NeverD contributors, 2026-12-31:
+ * avoid rebuilding an empty set of breakpoints on context restore. */
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
 #include "sysemu/cpus.h"
@@ -1035,10 +1037,7 @@ static uc_err uc_arm_context_restore(struct uc_struct *uc, uc_context *context)
         tlb_flush(uc->cpu);
     }
 
-    // The restored debug registers may enable different hardware breakpoints
-    // than the ones currently inserted, so rebuild them like QEMU does after
-    // loading a VM state.
-    hw_breakpoint_update_all(cpu);
+    uc_arm_restore_breakpoints(cpu);
     /* for context register writes, which leave the hflags */
     arm_rebuild_hflags(env);
     return UC_ERR_OK;
