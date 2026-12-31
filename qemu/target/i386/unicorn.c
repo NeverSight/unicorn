@@ -1,4 +1,5 @@
 /* Unicorn Emulator Engine */
+/* Modified by NeverD contributors, 2026-12-31: mixed-width GPR batches. */
 /* Modified by NeverD contributors, 2026-12-31: long-mode GPR batches
  * and PC writes. */
 /* Modified by NeverD contributors, 2026-12-31: physical x87 transfers and
@@ -1976,6 +1977,48 @@ uc_err x86_write_batch(struct uc_struct *uc, const int *regs,
     return x86_legacy_batch(uc, regs, vals, count, true, setpc);
 }
 
+#ifdef TARGET_X86_64
+/* Keep a narrow loop for the common full-width prefix. Once a dword
+ * appears, either width can follow it. A result can change a later ID
+ * or capacity, so inspect each entry only when it is reached. */
+static inline QEMU_ALWAYS_INLINE uc_err
+x86_checked_gprs(CPUX86State *env, const int *regs, void *const *dst,
+                 const void *const *src, size_t *sizes, int count,
+                 int *pos, bool write, bool qwords_only)
+{
+    uc_err ret = UC_ERR_OK;
+    int i = *pos;
+
+    for (; i < count; ++i) {
+        const X86GprView *view = gpr_view(UC_MODE_64, regs[i]);
+        size_t *size = sizes + i;
+
+        if (!view || (qwords_only && view->bytes != sizeof(uint64_t))) {
+            break;
+        }
+        if (view->bytes == sizeof(uint64_t)) {
+            CHECK_REG_TYPE(uint64_t);
+            if (write) {
+                env->regs[view->index] = ldq_he_p(src[i]);
+            } else {
+                stq_he_p(dst[i], env->regs[view->index]);
+            }
+        } else if (view->bytes == sizeof(uint32_t)) {
+            CHECK_REG_TYPE(uint32_t);
+            if (write) {
+                WRITE_DWORD(env->regs[view->index], (uint32_t)ldl_he_p(src[i]));
+            } else {
+                stl_he_p(dst[i], env->regs[view->index]);
+            }
+        } else {
+            break;
+        }
+    }
+    *pos = i;
+    return ret;
+}
+#endif
+
 /* A capacity can overlap a register value. Check and update it just
  * before accessing that value, including in a leading run of GPRs. */
 static inline QEMU_ALWAYS_INLINE uc_err
@@ -1993,19 +2036,15 @@ x86_checked_batch(struct uc_struct *uc, const int *regs, void *const *dst,
     }
 #ifdef TARGET_X86_64
     if (mode == UC_MODE_64) {
-        for (; i < count; ++i) {
-            const X86GprView *view = gpr_view(UC_MODE_64, regs[i]);
-            size_t *size = sizes + i;
-
-            if (!view || view->bytes != sizeof(uint64_t)) {
-                break;
-            }
-            CHECK_REG_TYPE(uint64_t);
-            if (write) {
-                env->regs[view->index] = ldq_he_p(src[i]);
-            } else {
-                stq_he_p(dst[i], env->regs[view->index]);
-            }
+        ret = x86_checked_gprs(env, regs, dst, src, sizes, count, &i,
+                               write, true);
+        if (ret != UC_ERR_OK) {
+            return ret;
+        }
+        ret = x86_checked_gprs(env, regs, dst, src, sizes, count, &i,
+                               write, false);
+        if (ret != UC_ERR_OK) {
+            return ret;
         }
     }
 #endif
