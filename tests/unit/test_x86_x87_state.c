@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2027-01-01: physical x87 tag word. */
 /* Modified by NeverD contributors, 2026-12-31:
  * encode and read the x87 memory image in little-endian order. */
 /* Original x87 state regression, NeverD contributors, 2026-12-21.
@@ -145,7 +146,79 @@ static void ResidentEntry(void)
     run_cases(0);
 }
 
+/* Classify physical registers even with nonzero TOP. Writing FPTAG sets
+ * emptiness only. Other entries are classified from their current value. */
+static void PhysicalTags(void)
+{
+    static const struct {
+        uint64_t Mantissa;
+        uint16_t Exponent;
+    } Values[] = {
+        {UINT64_C(0x8000000000000000), 1},      /* minimum normal */
+        {0, 0x8000},                            /* negative zero */
+        {1, 0},                                 /* denormal */
+        {123, 0x3fff},                          /* missing integer bit */
+        {UINT64_C(0x8000000000000000), 0xffff}, /* negative infinity */
+        {0, 0},                                 /* empty */
+        {UINT64_MAX, 0x7ffe},                   /* maximum normal */
+        {UINT64_C(0x8000000000000000), 0},      /* pseudo-denormal */
+    };
+    /* fnstenv [rbx] / o16 fnstenv [rbx+32] / fnsave [rbx+48] */
+    const uint8_t Program[] = {0xd9, 0x33, 0x66, 0xd9, 0x73,
+                               32,   0xdd, 0x73, 48};
+    /* frstor [rbx+48] / o16 fldenv [rbx+32] */
+    const uint8_t Restore[] = {0xdd, 0x63, 48, 0x66, 0xd9, 0x63, 32};
+    const uint16_t Expected = 0x8ea4;
+    uint16_t Status = 5 << 11, Tags = 0;
+    const uint64_t RestorePC = Code + sizeof(Program);
+    uint64_t BX = Data;
+    uint8_t Image[48 + 108];
+    uc_engine *UC;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &UC));
+    OK(uc_mem_map(UC, Code, PageBytes, UC_PROT_ALL));
+    OK(uc_mem_map(UC, Data, PageBytes, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(UC, Code, Program, sizeof(Program)));
+    OK(uc_mem_write(UC, RestorePC, Restore, sizeof(Restore)));
+    OK(uc_reg_write(UC, UC_X86_REG_RBX, &BX));
+    OK(uc_reg_write(UC, UC_X86_REG_FPSW, &Status));
+    for (unsigned I = 0; I < 8; ++I) {
+        uint8_t Value[10];
+
+        memcpy(Value, &Values[I].Mantissa, 8);
+        memcpy(Value + 8, &Values[I].Exponent, 2);
+        OK(uc_reg_write(UC, UC_X86_REG_FP0 + I, Value));
+    }
+    OK(uc_reg_write(UC, UC_X86_REG_FPTAG, &Tags));
+    OK(uc_reg_read(UC, UC_X86_REG_FPTAG, &Tags));
+    TEST_CHECK(Tags == 0x86a4); /* FP5 contains positive zero. */
+    Tags = 3 << 10;
+    OK(uc_reg_write(UC, UC_X86_REG_FPTAG, &Tags));
+    OK(uc_reg_read(UC, UC_X86_REG_FPTAG, &Tags));
+    TEST_CHECK(Tags == Expected);
+    OK(uc_emu_start(UC, Code, Code + sizeof(Program), 0, 0));
+    OK(uc_mem_read(UC, Data, Image, sizeof(Image)));
+    TEST_CHECK(load_x86_le(Image + 4, 2) == Status);
+    TEST_CHECK(load_x86_le(Image + 8, 2) == Expected);
+    TEST_CHECK(load_x86_le(Image + 32 + 4, 2) == Expected);
+    TEST_CHECK(load_x86_le(Image + 48 + 8, 2) == Expected);
+    OK(uc_reg_read(UC, UC_X86_REG_FPTAG, &Tags));
+    TEST_CHECK(Tags == 0xffff);
+    OK(uc_emu_start(UC, RestorePC, RestorePC + 3, 0, 0));
+    OK(uc_reg_read(UC, UC_X86_REG_FPTAG, &Tags));
+    TEST_CHECK(Tags == Expected);
+    Tags = 0xffff;
+    OK(uc_reg_write(UC, UC_X86_REG_FPTAG, &Tags));
+    OK(uc_reg_read(UC, UC_X86_REG_FPTAG, &Tags));
+    TEST_CHECK(Tags == 0xffff);
+    OK(uc_emu_start(UC, RestorePC + 3, RestorePC + sizeof(Restore), 0, 0));
+    OK(uc_reg_read(UC, UC_X86_REG_FPTAG, &Tags));
+    TEST_CHECK(Tags == Expected);
+    OK(uc_close(UC));
+}
+
 TEST_LIST = {
+    {"PhysicalTags", PhysicalTags},
 #define UC_X86_X87_STATE_TEST(Name) {#Name, Name},
 #include "x86_x87_state.def"
 #undef UC_X86_X87_STATE_TEST
