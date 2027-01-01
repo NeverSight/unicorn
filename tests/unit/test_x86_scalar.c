@@ -14,6 +14,7 @@
 /* Modified by NeverD contributors, 2026-12-31: increasing loop sums. */
 /* Modified by NeverD contributors, 2027-01-01: scalar operand decoding. */
 /* Modified by NeverD contributors, 2027-01-01: packed x86 register runs. */
+/* Modified by NeverD contributors, 2027-01-01: x87 metadata views. */
 #include "test_x86_lanes.h"
 
 enum { Code = 0x1000, Page = 0x1000, Data = 0x4000, RegisterCount = 16 };
@@ -1724,6 +1725,59 @@ static void test_fp_views(void)
             TEST_CHECK(!memcmp(value, expected[(5 + i) % 8], width));
             TEST_CHECK(buf.bytes[0] == 0xa5 && value[width] == 0xa5);
         }
+        OK(uc_close(uc));
+    }
+}
+
+/* Cross-check live views against a saved context. Distinct values catch
+ * a pair of swapped offsets even if both live operations use that pair. */
+static void test_fp_metadata(void)
+{
+    const uc_mode modes[] = {UC_MODE_16, UC_MODE_32, UC_MODE_64};
+    const int ids[] = {UC_X86_REG_FIP, UC_X86_REG_FDP, UC_X86_REG_FCS,
+                       UC_X86_REG_FDS, UC_X86_REG_FOP};
+    enum { count = sizeof(ids) / sizeof(ids[0]) };
+    uint64_t ip = UINT64_C(0x0123456789abcdef);
+    uint64_t dp = UINT64_C(0xfedcba9876543210);
+    uint16_t cs = 0xc123, ds = 0xd456, opcode = 0xf789;
+    void *fields[count] = {&ip, &dp, &cs, &ds, &opcode};
+    const size_t sizes[count] = {sizeof(ip), sizeof(dp), sizeof(cs), sizeof(ds),
+                                 sizeof(opcode)};
+    uint8_t data[count][sizeof(ip) + 2];
+    void *out[count];
+
+    for (unsigned m = 0; m < 3; ++m) {
+        uc_engine *uc;
+        uc_context *ctx;
+
+        TEST_CASE_("%u-bit guest", 16u << m);
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_context_alloc(uc, &ctx));
+        memset(data, 0xa5, sizeof(data));
+        for (unsigned i = 0; i < count; ++i) {
+            out[i] = data[i] + 1;
+            memcpy(out[i], fields[i], sizes[i]);
+            OK(uc_reg_write(uc, ids[i], out[i]));
+        }
+        OK(uc_context_save(uc, ctx));
+        memset(data, 0xa5, sizeof(data));
+        OK(uc_context_reg_read_batch(ctx, ids, out, count));
+        for (unsigned i = 0; i < count; ++i) {
+            TEST_CHECK(!memcmp(out[i], fields[i], sizes[i]));
+            TEST_CHECK(data[i][0] == 0xa5 && data[i][sizes[i] + 1] == 0xa5);
+        }
+
+        void *changed[count] = {&dp, &ip, &opcode, &cs, &ds};
+        OK(uc_context_reg_write_batch(ctx, ids, changed, count));
+        OK(uc_context_restore(uc, ctx));
+        memset(data, 0xa5, sizeof(data));
+        for (unsigned i = 0; i < count; ++i) {
+            OK(uc_reg_read(uc, ids[i], out[i]));
+            TEST_CHECK(!memcmp(out[i], changed[i], sizes[i]));
+            TEST_CHECK(data[i][0] == 0xa5 && data[i][sizes[i] + 1] == 0xa5);
+        }
+        TEST_CASE(NULL);
+        OK(uc_context_free(ctx));
         OK(uc_close(uc));
     }
 }
@@ -7766,6 +7820,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"vector_views", test_vector_views},
              {"packed_controls", test_packed_controls},
              {"fp_views", test_fp_views},
+             {"fp_metadata", test_fp_metadata},
              {"mmx_views", test_mmx_views},
              {"mmx_context", test_mmx_context},
              {"batch_fp_state", test_batch_fp_state},
