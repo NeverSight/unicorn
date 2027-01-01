@@ -15,6 +15,8 @@
 /* Modified by NeverD contributors, 2027-01-01: scalar operand decoding. */
 /* Modified by NeverD contributors, 2027-01-01: packed x86 register runs. */
 /* Modified by NeverD contributors, 2027-01-01: x87 metadata views. */
+/* Modified by NeverD contributors, 2027-01-01: signed low-part adds. */
+/* Modified by NeverD contributors, 2027-01-01: shared comparison flags. */
 #include "test_x86_lanes.h"
 
 enum { Code = 0x1000, Page = 0x1000, Data = 0x4000, RegisterCount = 16 };
@@ -3986,6 +3988,117 @@ static void test_loop_shift_budget(void)
     OK(uc_close(uc));
 }
 
+/* Compare a register loop with the same program kept in ordinary blocks.
+ * The extended value may remain live or be replaced. A dword add clears
+ * the high half, and SETZ can distinguish a zero byte from a zero sum. */
+static void test_loop_signed_add(void)
+{
+    static const struct {
+        uint8_t bytes[16];
+        unsigned size;
+        bool long_mode;
+    } forms[] = {
+        /* movsx edx,al / add eax,edx / add ebx,edx / add eax,65 */
+        {{0x0f, 0xbe, 0xd0, 1, 0xd0, 1, 0xd3, 0x83, 0xc0, 65}, 10, false},
+        /* movsx edx,ax / add eax,edx / movzx edx,dx / add ebx,edx */
+        {{0x0f, 0xbf, 0xd0, 1, 0xd0, 0x0f, 0xb7, 0xd2, 1, 0xd3}, 10, false},
+        /* movsx edx,al / add eax,edx / movzx edx,bx / xor eax,edx */
+        {{0x0f, 0xbe, 0xd0, 1, 0xd0, 0x0f, 0xb7, 0xd3, 0x31, 0xd0}, 10, false},
+        /* movsx edx,al / add eax,edx / setz bl / add esi,ebx */
+        {{0x0f, 0xbe, 0xd0, 1, 0xd0, 0x0f, 0x94, 0xc3, 1, 0xde}, 10, false},
+        /* movsx edx,al / add eax,edx / add edx,ebx / xor esi,edx */
+        {{0x0f, 0xbe, 0xd0, 1, 0xd0, 1, 0xda, 0x31, 0xd6}, 9, false},
+        /* movsx eax,al / add eax,eax / add eax,127 */
+        {{0x0f, 0xbe, 0xc0, 1, 0xc0, 0x83, 0xc0, 127}, 8, false},
+        /* movzx edx,al / add eax,edx / add eax,65 */
+        {{0x0f, 0xb6, 0xd0, 1, 0xd0, 0x83, 0xc0, 65}, 8, false},
+        /* movsx edx,al / add eax,ebx */
+        {{0x0f, 0xbe, 0xd0, 1, 0xd8}, 5, false},
+        /* movsx rdx,ax / add rax,rdx / add rbx,rdx */
+        {{0x48, 0x0f, 0xbf, 0xd0, 0x48, 1, 0xd0, 0x48, 1, 0xd3}, 10, true},
+        /* add rbx,rax / movsx edx,al / add eax,edx */
+        {{0x48, 1, 0xc3, 0x0f, 0xbe, 0xd0, 1, 0xd0}, 8, true},
+        /* movsx rdx,al / add eax,edx / add rbx,rax */
+        {{0x48, 0x0f, 0xbe, 0xd0, 1, 0xd0, 0x48, 1, 0xc3}, 9, true},
+        /* movsx r9d,r12b / add r12d,r9d / movzx r9d,r11w / xor r12d,r9d */
+        {{0x45, 0x0f, 0xbe, 0xcc, 0x45, 1, 0xcc, 0x45, 0x0f, 0xb7, 0xcb, 0x45,
+          0x31, 0xcc},
+         14,
+         true},
+    };
+    static const uint16_t low[] = {0,    1,      0x7f,   0x80,
+                                   0xff, 0x7fff, 0x8000, 0xffff};
+    /* inc ecx / cmp ecx,edi / jne body */
+    static const uint8_t latch[] = {0xff, 0xc1, 0x39, 0xf9, 0x75, 0};
+
+    for (unsigned mode = 0; mode < 2; ++mode) {
+        const int regs[] = {
+            mode ? UC_X86_REG_RAX : UC_X86_REG_EAX,
+            mode ? UC_X86_REG_RBX : UC_X86_REG_EBX,
+            mode ? UC_X86_REG_RCX : UC_X86_REG_ECX,
+            mode ? UC_X86_REG_RDX : UC_X86_REG_EDX,
+            mode ? UC_X86_REG_RSI : UC_X86_REG_ESI,
+            mode ? UC_X86_REG_RDI : UC_X86_REG_EDI,
+            mode ? UC_X86_REG_RIP : UC_X86_REG_EIP,
+            UC_X86_REG_EFLAGS,
+            UC_X86_REG_R9,
+            UC_X86_REG_R11,
+            UC_X86_REG_R12,
+        };
+        uc_engine *engines[2];
+        uc_hook hook;
+        for (unsigned r = 0; r < 2; ++r) {
+            OK(uc_open(UC_ARCH_X86, mode ? UC_MODE_64 : UC_MODE_32,
+                       &engines[r]));
+            OK(uc_mem_map(engines[r], Code, Page, UC_PROT_ALL));
+        }
+        OK(uc_hook_add(engines[1], &hook, UC_HOOK_BLOCK, unreachable_block,
+                       NULL, Data, Data));
+        for (unsigned i = 0; i < sizeof(forms) / sizeof(forms[0]); ++i) {
+            if (!mode && forms[i].long_mode) {
+                continue;
+            }
+            uint8_t code[sizeof(forms[i].bytes) + sizeof(latch)];
+            unsigned n = forms[i].size + sizeof(latch);
+            memcpy(code, forms[i].bytes, forms[i].size);
+            memcpy(code + forms[i].size, latch, sizeof(latch));
+            code[n - 1] = (uint8_t)(0u - n);
+            for (unsigned r = 0; r < 2; ++r) {
+                OK(uc_ctl_remove_cache(engines[r], Code, Code + Page - 1));
+                OK(uc_mem_write(engines[r], Code, code, n));
+            }
+            for (unsigned j = 0; j < sizeof(low) / sizeof(low[0]); ++j) {
+                uint64_t input = UINT64_C(0xfedcba9887650000) | low[j];
+                for (unsigned r = 0; r < 2; ++r) {
+                    uc_engine *uc = engines[r];
+                    write_reg(uc, regs[0], input, mode);
+                    write_reg(uc, regs[1], 0x817f, mode);
+                    write_reg(uc, regs[2], 0, mode);
+                    write_reg(uc, regs[3], 0x5a, mode);
+                    write_reg(uc, regs[4], 0, mode);
+                    write_reg(uc, regs[5], 37, mode);
+                    write_reg(uc, UC_X86_REG_EFLAGS, 2, false);
+                    if (mode) {
+                        write_reg(uc, UC_X86_REG_R9, 0x5a, true);
+                        write_reg(uc, UC_X86_REG_R11, 0xb3, true);
+                        write_reg(uc, UC_X86_REG_R12, input, true);
+                    }
+                    OK(uc_emu_start(uc, Code, Code + n, 0, 0));
+                }
+                for (unsigned k = 0; k < (mode ? 11u : 8u); ++k) {
+                    bool full = mode && regs[k] != UC_X86_REG_EFLAGS;
+                    TEST_CHECK(read_reg(engines[0], regs[k], full) ==
+                               read_reg(engines[1], regs[k], full));
+                    TEST_MSG("mode=%u form=%u low=%x reg=%u", mode, i,
+                             (unsigned)low[j], k);
+                }
+            }
+        }
+        OK(uc_close(engines[0]));
+        OK(uc_close(engines[1]));
+    }
+}
+
 /* Loop bodies with the register operations that the loop planner alone
  * decodes: the extensions, NOT, NEG, and the shifts and rotates by CL. Each
  * body runs in an engine that can lower its loop and in one that a block
@@ -4392,6 +4505,111 @@ static void test_loop_instruction_latch(void)
                 TEST_MSG("mode=%u form=%u order=%u pass=%u reg=%u: %" PRIx64
                          " and %" PRIx64,
                          mode, form, order, pass, k, lowered, translated);
+            }
+        }
+        OK(uc_close(engines[0]));
+        OK(uc_close(engines[1]));
+    }
+}
+
+/* Two readers share a comparison, then a second comparison supplies
+ * fresh flags. Accumulate both results so that the last iteration in
+ * an ordinary block cannot hide a wrong condition in an earlier one. */
+static void test_loop_shared_compare(void)
+{
+    static const uint64_t inputs[][2] = {
+        {0, 0},
+        {0, 37},
+        {17, 101},
+        {UINT32_MAX - 36, 0},
+        {INT32_MAX - 36, UINT32_C(0x80000000)},
+        {UINT64_MAX - 36, 0},
+        {INT64_MAX - 36, UINT64_C(0x8000000000000000)},
+    };
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        bool wide = mode == 2;
+        const int regs[] = {
+            mode ? UC_X86_REG_RAX : UC_X86_REG_EAX,
+            mode ? UC_X86_REG_RBX : UC_X86_REG_EBX,
+            mode ? UC_X86_REG_RCX : UC_X86_REG_ECX,
+            mode ? UC_X86_REG_RDX : UC_X86_REG_EDX,
+            mode ? UC_X86_REG_RSI : UC_X86_REG_ESI,
+            mode ? UC_X86_REG_RDI : UC_X86_REG_EDI,
+            mode ? UC_X86_REG_RIP : UC_X86_REG_EIP,
+            UC_X86_REG_EFLAGS,
+        };
+        uc_engine *engines[2];
+        uc_hook hook;
+        for (unsigned r = 0; r < 2; ++r) {
+            OK(uc_open(UC_ARCH_X86, mode ? UC_MODE_64 : UC_MODE_32,
+                       &engines[r]));
+            OK(uc_mem_map(engines[r], Code, Page, UC_PROT_ALL));
+        }
+        OK(uc_hook_add(engines[1], &hook, UC_HOOK_BLOCK, unreachable_block,
+                       NULL, Data, Data));
+
+        for (unsigned pair = 0; pair < 32; ++pair) {
+            uint8_t code[40];
+            unsigned n = 0;
+            if (wide) {
+                code[n++] = 0x48;
+            }
+            code[n++] = 0x39; /* cmp (r/e)ax, (r/e)dx */
+            code[n++] = 0xd0;
+            if (wide) {
+                code[n++] = 0x48;
+            }
+            code[n++] = 0x0f; /* cmova or cmovbe (r/e)si, (r/e)ax */
+            code[n++] = pair < 16 ? 0x47 : 0x46;
+            code[n++] = 0xf0;
+            code[n++] = 0x0f; /* setcc bl */
+            code[n++] = 0x90 + pair % 16;
+            code[n++] = 0xc3;
+            static const uint8_t combine[] = {
+                1,    0xf7, 1,    0xdf,       /* add edi, esi / add edi, ebx */
+                0x39, 0xc2, 0x0f, 0x96, 0xc3, /* cmp edx, eax / setbe bl */
+                1,    0xdf,                   /* add edi, ebx */
+            };
+            static const uint8_t latch[] = {
+                0x83, 0xc0, 37, /* add (r/e)ax, 37 */
+                0xff, 0xc1,     /* inc ecx */
+                0x83, 0xf9, 23, /* cmp ecx, 23 */
+                0x75, 0,        /* jne body */
+            };
+            memcpy(code + n, combine, sizeof(combine));
+            n += sizeof(combine);
+            if (wide) {
+                code[n++] = 0x48;
+            }
+            memcpy(code + n, latch, sizeof(latch));
+            n += sizeof(latch);
+            code[n - 1] = (uint8_t)(0u - n);
+            for (unsigned r = 0; r < 2; ++r) {
+                OK(uc_ctl_remove_cache(engines[r], Code, Code + Page - 1));
+                OK(uc_mem_write(engines[r], Code, code, n));
+            }
+            for (unsigned j = 0; j < sizeof(inputs) / sizeof(inputs[0]); ++j) {
+                const uint64_t initial[] = {inputs[j][0],
+                                            UINT64_MAX,
+                                            0,
+                                            inputs[j][1],
+                                            UINT64_C(0xabcdef0100000007),
+                                            31};
+                for (unsigned r = 0; r < 2; ++r) {
+                    for (unsigned i = 0;
+                         i < sizeof(initial) / sizeof(initial[0]); ++i) {
+                        write_reg(engines[r], regs[i], initial[i], mode != 0);
+                    }
+                    OK(uc_emu_start(engines[r], Code, Code + n, 0, 0));
+                }
+                for (unsigned i = 0; i < sizeof(regs) / sizeof(regs[0]); ++i) {
+                    bool full = mode && regs[i] != UC_X86_REG_EFLAGS;
+                    uint64_t plain = read_reg(engines[1], regs[i], full);
+                    uint64_t direct = read_reg(engines[0], regs[i], full);
+                    TEST_CHECK(direct == plain);
+                    TEST_MSG("mode=%u pair=%u input=%u register=%u", mode, pair,
+                             j, i);
+                }
             }
         }
         OK(uc_close(engines[0]));
@@ -7740,8 +7958,10 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"loops64", test_loops64},
              {"loop_shift_copy", test_loop_shift_copy},
              {"loop_shift_budget", test_loop_shift_budget},
+             {"loop_signed_add", test_loop_signed_add},
              {"loop_register_forms", test_loop_register_forms},
              {"loop_instruction_latch", test_loop_instruction_latch},
+             {"loop_shared_compare", test_loop_shared_compare},
              {"loop_flag_readers", test_loop_flag_readers},
              {"loop_byte_forms", test_loop_byte_forms},
              {"loop_code_page", test_loop_code_page},
