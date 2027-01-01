@@ -24,6 +24,7 @@
  * IN THE SOFTWARE.
  */
 
+/* Modified by NeverD contributors, 2027-01-01: handle null case names. */
 #ifndef ACUTEST_H
 #define ACUTEST_H
 
@@ -178,7 +179,7 @@
  * the last test case after exiting the loop), you may use TEST_CASE(NULL).
  */
 #define TEST_CASE_(...) acutest_case_(__VA_ARGS__)
-#define TEST_CASE(name) acutest_case_("%s", name)
+#define TEST_CASE(name) acutest_named_case_(name)
 
 /* Maximal output per TEST_CASE call. Longer messages are cut.
  * You may define another limit prior including "acutest.h"
@@ -363,6 +364,16 @@ void acutest_case_(const char *fmt, ...);
 void acutest_message_(const char *fmt, ...);
 void acutest_dump_(const char *title, const void *addr, size_t size);
 void acutest_abort_(void) ACUTEST_ATTRIBUTE_(noreturn);
+
+/* Let a null name clear the active case without passing it to %s.
+ * A name with a percent sign is still a literal string. */
+static inline void acutest_named_case_(const char *name)
+{
+    if (name == NULL)
+        acutest_case_(NULL);
+    else
+        acutest_case_("%s", name);
+}
 
 #ifndef TEST_NO_MAIN
 
