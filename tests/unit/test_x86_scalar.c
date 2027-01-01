@@ -16,6 +16,7 @@
 /* Modified by NeverD contributors, 2027-01-01: packed x86 register runs. */
 /* Modified by NeverD contributors, 2027-01-01: x87 metadata views. */
 /* Modified by NeverD contributors, 2027-01-01: signed low-part adds. */
+/* Modified by NeverD contributors, 2027-01-01: shared comparison flags. */
 #include "test_x86_lanes.h"
 
 enum { Code = 0x1000, Page = 0x1000, Data = 0x4000, RegisterCount = 16 };
@@ -4511,6 +4512,111 @@ static void test_loop_instruction_latch(void)
     }
 }
 
+/* Two readers share a comparison, then a second comparison supplies
+ * fresh flags. Accumulate both results so that the last iteration in
+ * an ordinary block cannot hide a wrong condition in an earlier one. */
+static void test_loop_shared_compare(void)
+{
+    static const uint64_t inputs[][2] = {
+        {0, 0},
+        {0, 37},
+        {17, 101},
+        {UINT32_MAX - 36, 0},
+        {INT32_MAX - 36, UINT32_C(0x80000000)},
+        {UINT64_MAX - 36, 0},
+        {INT64_MAX - 36, UINT64_C(0x8000000000000000)},
+    };
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        bool wide = mode == 2;
+        const int regs[] = {
+            mode ? UC_X86_REG_RAX : UC_X86_REG_EAX,
+            mode ? UC_X86_REG_RBX : UC_X86_REG_EBX,
+            mode ? UC_X86_REG_RCX : UC_X86_REG_ECX,
+            mode ? UC_X86_REG_RDX : UC_X86_REG_EDX,
+            mode ? UC_X86_REG_RSI : UC_X86_REG_ESI,
+            mode ? UC_X86_REG_RDI : UC_X86_REG_EDI,
+            mode ? UC_X86_REG_RIP : UC_X86_REG_EIP,
+            UC_X86_REG_EFLAGS,
+        };
+        uc_engine *engines[2];
+        uc_hook hook;
+        for (unsigned r = 0; r < 2; ++r) {
+            OK(uc_open(UC_ARCH_X86, mode ? UC_MODE_64 : UC_MODE_32,
+                       &engines[r]));
+            OK(uc_mem_map(engines[r], Code, Page, UC_PROT_ALL));
+        }
+        OK(uc_hook_add(engines[1], &hook, UC_HOOK_BLOCK, unreachable_block,
+                       NULL, Data, Data));
+
+        for (unsigned pair = 0; pair < 32; ++pair) {
+            uint8_t code[40];
+            unsigned n = 0;
+            if (wide) {
+                code[n++] = 0x48;
+            }
+            code[n++] = 0x39; /* cmp (r/e)ax, (r/e)dx */
+            code[n++] = 0xd0;
+            if (wide) {
+                code[n++] = 0x48;
+            }
+            code[n++] = 0x0f; /* cmova or cmovbe (r/e)si, (r/e)ax */
+            code[n++] = pair < 16 ? 0x47 : 0x46;
+            code[n++] = 0xf0;
+            code[n++] = 0x0f; /* setcc bl */
+            code[n++] = 0x90 + pair % 16;
+            code[n++] = 0xc3;
+            static const uint8_t combine[] = {
+                1,    0xf7, 1,    0xdf,       /* add edi, esi / add edi, ebx */
+                0x39, 0xc2, 0x0f, 0x96, 0xc3, /* cmp edx, eax / setbe bl */
+                1,    0xdf,                   /* add edi, ebx */
+            };
+            static const uint8_t latch[] = {
+                0x83, 0xc0, 37, /* add (r/e)ax, 37 */
+                0xff, 0xc1,     /* inc ecx */
+                0x83, 0xf9, 23, /* cmp ecx, 23 */
+                0x75, 0,        /* jne body */
+            };
+            memcpy(code + n, combine, sizeof(combine));
+            n += sizeof(combine);
+            if (wide) {
+                code[n++] = 0x48;
+            }
+            memcpy(code + n, latch, sizeof(latch));
+            n += sizeof(latch);
+            code[n - 1] = (uint8_t)(0u - n);
+            for (unsigned r = 0; r < 2; ++r) {
+                OK(uc_ctl_remove_cache(engines[r], Code, Code + Page - 1));
+                OK(uc_mem_write(engines[r], Code, code, n));
+            }
+            for (unsigned j = 0; j < sizeof(inputs) / sizeof(inputs[0]); ++j) {
+                const uint64_t initial[] = {inputs[j][0],
+                                            UINT64_MAX,
+                                            0,
+                                            inputs[j][1],
+                                            UINT64_C(0xabcdef0100000007),
+                                            31};
+                for (unsigned r = 0; r < 2; ++r) {
+                    for (unsigned i = 0;
+                         i < sizeof(initial) / sizeof(initial[0]); ++i) {
+                        write_reg(engines[r], regs[i], initial[i], mode != 0);
+                    }
+                    OK(uc_emu_start(engines[r], Code, Code + n, 0, 0));
+                }
+                for (unsigned i = 0; i < sizeof(regs) / sizeof(regs[0]); ++i) {
+                    bool full = mode && regs[i] != UC_X86_REG_EFLAGS;
+                    uint64_t plain = read_reg(engines[1], regs[i], full);
+                    uint64_t direct = read_reg(engines[0], regs[i], full);
+                    TEST_CHECK(direct == plain);
+                    TEST_MSG("mode=%u pair=%u input=%u register=%u", mode, pair,
+                             j, i);
+                }
+            }
+        }
+        OK(uc_close(engines[0]));
+        OK(uc_close(engines[1]));
+    }
+}
+
 /* CMOVcc and SETcc in a loop body read the host's flags where the loop is
  * lowered. The instruction that sets them can be a CMP, a TEST, a NEG, or
  * an ADD or SUB of two registers, and between the two can lie instructions
@@ -7855,6 +7961,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"loop_signed_add", test_loop_signed_add},
              {"loop_register_forms", test_loop_register_forms},
              {"loop_instruction_latch", test_loop_instruction_latch},
+             {"loop_shared_compare", test_loop_shared_compare},
              {"loop_flag_readers", test_loop_flag_readers},
              {"loop_byte_forms", test_loop_byte_forms},
              {"loop_code_page", test_loop_code_page},
