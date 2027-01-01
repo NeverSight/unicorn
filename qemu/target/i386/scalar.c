@@ -6,6 +6,7 @@
    interpreted. */
 /* Modified by NeverD contributors, 2026-12-31: countdown operands. */
 /* Modified by NeverD contributors, 2026-12-31: loop and short block entry. */
+/* Modified by NeverD contributors, 2026-12-31: independent register clears. */
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "exec/exec-all.h"
@@ -3644,6 +3645,12 @@ bool x86_plan_register_link(CPUState *cpu, const TranslationBlock *tb,
     return true;
 }
 
+static inline bool scalar_countdown_clear(const X86ScalarInsn *op)
+{
+    return (op->op == SC_SUB || op->op == SC_XOR) && !op->immediate &&
+           op->dst == op->src;
+}
+
 /* Dword writes zero-extend even for a net zero change. Retain the
  * write mask and reject destinations that change width. */
 static bool scalar_countdown_regs(X86CountdownRegs *regs,
@@ -3655,11 +3662,12 @@ static bool scalar_countdown_regs(X86CountdownRegs *regs,
     for (unsigned i = 0; i < n; ++i) {
         const X86ScalarInsn *op = &ops[i];
         unsigned mask;
+        bool clear = scalar_countdown_clear(op);
 
         /* Some other operations use dst for a constant. Check the
          * operation before using dst as a register number. */
         if (op->op != SC_INC && op->op != SC_DEC && op->op != SC_LEA &&
-            op->op != SC_ADD && op->op != SC_SUB) {
+            op->op != SC_ADD && op->op != SC_SUB && !clear) {
             return false;
         }
         mask = 1u << op->dst;
@@ -3670,7 +3678,16 @@ static bool scalar_countdown_regs(X86CountdownRegs *regs,
         if (op->op == SC_LEA && (op->indexed || op->dst != op->src)) {
             return false;
         }
-        if (op->op == SC_ADD && !op->immediate && op->dst == op->src) {
+        if (clear) {
+            /* A cleared destination can have other clears, but no
+             * additions, doublings or other writes in this run. */
+            if ((regs->written & mask) && !(regs->cleared & mask)) {
+                return false;
+            }
+            regs->cleared |= mask;
+        } else if (regs->cleared & mask) {
+            return false;
+        } else if (op->op == SC_ADD && !op->immediate && op->dst == op->src) {
             /* Any other use of this value needs the intermediate sums. */
             if (regs->doubled != op->dst &&
                 (regs->doubled >= 0 || (regs->written & mask))) {
@@ -3700,7 +3717,8 @@ static bool scalar_countdown_regs(X86CountdownRegs *regs,
             regs->wide |= mask;
         }
     }
-    if (regs->doubled >= 0 && (regs->inputs & (1u << regs->doubled))) {
+    if ((regs->inputs & regs->cleared) ||
+        (regs->doubled >= 0 && (regs->inputs & (1u << regs->doubled)))) {
         return false;
     }
 
@@ -3753,9 +3771,12 @@ static bool scalar_countdown_step(X86CountdownRun *run,
         const X86ScalarInsn *op = &ops[i];
         target_ulong change =
             op->op == SC_INC || op->op == SC_DEC ? 1 : op->value;
-        bool carry = op->op == SC_ADD || op->op == SC_SUB;
+        bool clear = scalar_countdown_clear(op);
+        bool carry = clear || op->op == SC_ADD || op->op == SC_SUB;
 
-        if (carry && !op->immediate) {
+        if (clear) {
+            change = 0;
+        } else if (carry && !op->immediate) {
             run->factor[op->dst] += op->op == SC_ADD ? 1 : -1;
             /* Include source advances since the start of this pass. */
             change = op->src == counter->dst ? -(target_ulong)run->steps
