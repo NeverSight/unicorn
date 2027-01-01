@@ -9,6 +9,8 @@
  * and their kin.
  * Modified by NeverD contributors, 2026-12-29: tcg_gen_side_exit;
  * tcg_gen_loop_head and tcg_gen_loop_back.
+ * Modified by NeverD contributors, 2027-01-01: guard single trace callbacks
+ * on hosts with per-thread JIT permissions.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -54,7 +56,14 @@ static inline void gen_uc_tracecode(TCGContext *tcg_ctx, int32_t size, int32_t t
     };
 
     const int hook_type = type & UC_HOOK_IDX_MASK;
-    if (puc->hooks_count[hook_type] == 1) {
+#ifdef USE_MAP_JIT
+    /* A callback can translate code or start another run. Return through
+     * the same JIT guard as multiple observers, not straight into the TB. */
+    const bool direct = false;
+#else
+    const bool direct = puc->hooks_count[hook_type] == 1;
+#endif
+    if (direct) {
         cur = puc->hook[hook_type].head;
         
         while (cur) {
