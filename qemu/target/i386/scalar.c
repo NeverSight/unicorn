@@ -9,6 +9,7 @@
 /* Modified by NeverD contributors, 2026-12-31: independent register clears. */
 /* Modified by NeverD contributors, 2026-12-31: increasing loop counters. */
 /* Modified by NeverD contributors, 2027-01-01: common scalar forms. */
+/* Modified by NeverD contributors, 2027-01-01: repeated comparisons. */
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "exec/exec-all.h"
@@ -1252,20 +1253,62 @@ static target_ulong string_element(const uint8_t *p, unsigned width)
     return scalar_load_word(p, width == 8);
 }
 
-/* Return the number of completed comparisons, including the one that
- * stops the repetition. Both intervals are validated plain RAM. */
-static unsigned string_compare_count(const uint8_t *dst, const uint8_t *src,
-                                     target_ulong value, unsigned width,
-                                     unsigned count, bool backward, bool repz)
+/* Test qwords in pairs. For an odd count the caller already reads
+ * the last element to compute the flags. */
+static unsigned
+string_compare_qwords(const uint8_t *dst, const uint8_t *src, target_ulong value,
+                      unsigned count, bool backward, bool repz)
 {
-    if (!src && !repz && !backward && width == 1) {
-        const uint8_t *end = memchr(dst, (uint8_t)value, count);
-        return end ? (unsigned)(end - dst) + 1 : count;
+    unsigned offset = backward ? (count - 1) * 8 : 0;
+
+    for (unsigned i = 0; i + 2 <= count; i += 2) {
+        for (unsigned j = 0; j < 2; ++j) {
+            uint64_t lhs = src ? ldq_le_p(src + offset) : value;
+            if ((lhs == ldq_le_p(dst + offset)) != repz) {
+                return i + j + 1;
+            }
+            offset += backward ? -8 : 8;
+        }
     }
-    if (src && repz && !memcmp(src, dst, count * width)) {
-        return count;
+    return count;
+}
+
+static QEMU_NOINLINE unsigned
+string_compare_packed(const uint8_t *dst, const uint8_t *src, target_ulong value,
+                      unsigned width, unsigned count, bool backward, bool repz)
+{
+    /* value has been masked to the element width by scalar_rep.
+     * Multiplication broadcasts it without carrying between elements. */
+    static const uint64_t ones[] = {
+        UINT64_C(0x0101010101010101),
+        UINT64_C(0x0001000100010001),
+        UINT64_C(0x0000000100000001),
+    };
+    unsigned shift = ctz32(width);
+    unsigned lanes = 8u >> shift;
+    uint64_t pattern = ones[shift] * value;
+    uint64_t low = ~(ones[shift] << (width * 8 - 1));
+    unsigned i = 0;
+
+    while (count - i >= lanes) {
+        unsigned offset = (backward ? count - i - lanes : i) * width;
+        uint64_t lhs = src ? ldq_le_p(src + offset) : pattern;
+        uint64_t stop = lhs ^ ldq_le_p(dst + offset);
+
+        if (!repz) {
+            /* Keep only the high bit of each zero element. Clearing the
+             * high bits before adding prevents carries across elements,
+             * so the first match is exact in either direction. */
+            stop = ~(((stop & low) + low) | stop | low);
+        }
+        if (stop) {
+            unsigned bit = backward ? clz64(stop) : ctz64(stop);
+            return i + (bit >> (shift + 3)) + 1;
+        }
+        i += lanes;
     }
-    for (unsigned i = 0; i < count - 1; ++i) {
+
+    for (; i < count - 1; ++i) {
         unsigned offset = (backward ? count - 1 - i : i) * width;
         target_ulong lhs = src ? string_element(src + offset, width) : value;
         if ((lhs == string_element(dst + offset, width)) != repz) {
@@ -1275,10 +1318,35 @@ static unsigned string_compare_count(const uint8_t *dst, const uint8_t *src,
     return count;
 }
 
+/* Return the number of completed comparisons, including the one that
+ * stops the repetition. Both intervals are validated plain RAM. */
+static unsigned string_compare_count(const uint8_t *dst, const uint8_t *src,
+                                     target_ulong value, unsigned width,
+                                     unsigned count, bool backward, bool repz)
+{
+    if (count == 1) {
+        return 1;
+    }
+    if (!src && !repz && !backward && width == 1) {
+        const uint8_t *end = memchr(dst, (uint8_t)value, count);
+        return end ? (unsigned)(end - dst) + 1 : count;
+    }
+    if (src && repz && !memcmp(src, dst, count * width)) {
+        return count;
+    }
+
+    if (width == 8) {
+        return string_compare_qwords(dst, src, value, count, backward, repz);
+    }
+
+    return string_compare_packed(dst, src, value, width, count, backward, repz);
+}
+
 /* Only the ordinary address size and flat DS/ES are admitted. Counted
  * execution retains TCG's per-iteration instruction boundaries. */
-static int scalar_rep(CPUState *cpu, const uint8_t *page, target_ulong pc,
-                      unsigned available, bool code64)
+static QEMU_NOINLINE int
+scalar_rep(CPUState *cpu, const uint8_t *page, target_ulong pc,
+           unsigned available, bool code64)
 {
     CPUX86State *env = cpu->env_ptr;
     const uint8_t *code = page + (pc & ~TARGET_PAGE_MASK);

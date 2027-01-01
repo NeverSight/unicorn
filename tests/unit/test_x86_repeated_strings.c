@@ -4,6 +4,8 @@
  * stepping the instructions with TF and by faulting them. */
 /* Modified by NeverD contributors, 2026-12-27: comparisons that end at a
  * missing page. */
+/* Modified by NeverD contributors, 2027-01-01: EFLAGS buffer width. */
+/* Modified by NeverD contributors, 2027-01-01: first stopping element. */
 #include "unicorn_test.h"
 #include <string.h>
 
@@ -33,7 +35,7 @@ static void CompareFlagsBetweenIterations(void)
         uint8_t SourceFill, TargetFill;
         int Index; /* target byte that differs from the fill, or -1 */
         uint8_t Value;
-        uint64_t Flags; /* flags & 0x8d5 when the instruction ends */
+        uint32_t Flags; /* flags & 0x8d5 when the instruction ends */
         uint64_t Rcx;
     } Cases[] = {
         {"RepeScan", {0xf3, 0xae}, 2, 100, 0x41, 0, 0x41, 5, 0x42, 0x095, 94},
@@ -76,7 +78,8 @@ static void CompareFlagsBetweenIterations(void)
     for (size_t I = 0; I < sizeof(Cases) / sizeof(Cases[0]); ++I) {
         uint8_t Source[256], Target[256];
         uint64_t Rcx = Cases[I].Count, Rsi = Data, Rdi = Data + 0x100;
-        uint64_t Rax = Cases[I].Rax, Flags = 0xad7, Rip = 0;
+        uint64_t Rax = Cases[I].Rax, Rip = 0;
+        uint32_t Flags = 0xad7;
         uc_engine *UC;
         int Steps = 0;
 
@@ -115,6 +118,80 @@ static void CompareFlagsBetweenIterations(void)
     TEST_CASE(NULL);
 }
 
+/* With REPNE, a zero XOR next to a one can borrow across an element
+ * boundary in a packed zero test. The first stop must be exact in both
+ * directions. REPE must also notice changes in the highest byte. */
+static void FirstStoppingElement(void)
+{
+    enum { Count = 19 };
+    const uint64_t Source = Data + 1, Target = Data + 0x203;
+
+    for (unsigned Form = 0; Form < 8; ++Form) {
+        bool Back = Form & 1, Compare = Form & 2, Repe = Form & 4;
+        for (unsigned K = 0; K < 4; ++K) {
+            unsigned Width = 1u << K, Size = 2 + (K & 1);
+            uint8_t CodeBytes[] = {Repe ? 0xf3 : 0xf2, K == 1 ? 0x66 : 0x48, 0};
+            uint8_t A[Count * 8] = {0}, B[sizeof(A)];
+            uint64_t Start = Back ? (Count - 1) * Width : 0;
+            uint64_t Rax = Compare ? 0x5a : UINT64_MAX << (Width * 8 - 1);
+
+            CodeBytes[Size - 1] = (Compare ? 0xa6 : 0xae) + (Width != 1);
+            uc_engine *UC = open_with(CodeBytes, Size);
+            for (unsigned I = 0; I < Count; ++I) {
+                A[(I + 1) * Width - 1] = 0x80;
+            }
+            OK(uc_mem_write(UC, Source, A, Count * Width));
+            OK(uc_reg_write(UC, UC_X86_REG_RAX, &Rax));
+            for (unsigned Stop = 0; Stop <= Count; ++Stop) {
+                unsigned Done = Stop == Count ? Count : Stop + 1;
+                uint64_t Step = Back ? -(uint64_t)Width : Width;
+                uint64_t Rsi = Source + Start, Rdi = Target + Start;
+                uint64_t Rcx = Count, Rip = 0;
+                uint32_t Flags = 0x8d7 | (Back << 10);
+                uint32_t Mismatch = Repe ? (Width == 1 ? 0x80 : 0x84) : 0x95;
+                bool Equal = (Stop == Count) == Repe;
+
+                TEST_CASE_("form %u, width %u, stop %u", Form, Width, Stop);
+                memcpy(B, A, Count * Width);
+                for (unsigned I = 0; I < Count; ++I) {
+                    unsigned Pos = (Back ? Count - 1 - I : I) * Width;
+                    /* A lone first mismatch checks the compared interval.
+                     * Later stops also check the order of adjacent hits. */
+                    bool Hit = I == Stop || (Stop && I == Stop + 1);
+                    if (Hit == Repe) {
+                        if (Repe) {
+                            B[Pos + Width - 1] = 0;
+                        } else {
+                            B[Pos] ^= 1;
+                            if (I % 2 && I + 1 < Count) {
+                                B[Pos + Width - 1] ^= 0x80;
+                            }
+                        }
+                    }
+                }
+                OK(uc_mem_write(UC, Target, B, Count * Width));
+                OK(uc_reg_write(UC, UC_X86_REG_RCX, &Rcx));
+                OK(uc_reg_write(UC, UC_X86_REG_RSI, &Rsi));
+                OK(uc_reg_write(UC, UC_X86_REG_RDI, &Rdi));
+                OK(uc_reg_write(UC, UC_X86_REG_EFLAGS, &Flags));
+                OK(uc_emu_start(UC, Code, Code + Size, 0, 0));
+                OK(uc_reg_read(UC, UC_X86_REG_RIP, &Rip));
+                OK(uc_reg_read(UC, UC_X86_REG_RCX, &Rcx));
+                OK(uc_reg_read(UC, UC_X86_REG_RSI, &Rsi));
+                OK(uc_reg_read(UC, UC_X86_REG_RDI, &Rdi));
+                OK(uc_reg_read(UC, UC_X86_REG_EFLAGS, &Flags));
+                TEST_CHECK(Rip == Code + Size && Rcx == Count - Done);
+                TEST_CHECK(Rsi == Source + Start + (Compare ? Done * Step : 0));
+                TEST_CHECK(Rdi == Target + Start + Done * Step);
+                TEST_CHECK(Flags ==
+                           ((Back << 10) | 2u | (Equal ? 0x44 : Mismatch)));
+            }
+            OK(uc_close(UC));
+        }
+    }
+    TEST_CASE(NULL);
+}
+
 /* A page that is missing ends a comparison of many elements in front of the
  * one that needs it. The flags are still those from before the instruction:
  * nobody has made the comparison that sets them. */
@@ -141,8 +218,8 @@ static void MissingPageKeepsFlags(void)
             const uint64_t Count = 200, Rest = 64 / (Size == 3 ? 8 : 1);
             uint64_t Rcx = Count, Rsi = Data, Rdi = Data + 0x1000 - 64;
             uint64_t Rax = I == 2 ? 0 : 0x41, Rip = 0;
-            uint64_t Flags = Run & 1 ? 0xad7 : 0x202;
-            const uint64_t Before = Flags;
+            uint32_t Flags = Run & 1 ? 0xad7 : 0x202;
+            const uint32_t Before = Flags;
 
             OK(uc_reg_write(UC, UC_X86_REG_RCX, &Rcx));
             OK(uc_reg_write(UC, UC_X86_REG_RSI, &Rsi));
@@ -157,8 +234,8 @@ static void MissingPageKeepsFlags(void)
             OK(uc_reg_read(UC, UC_X86_REG_EFLAGS, &Flags));
             if (!TEST_CHECK(Flags == Before && Rcx == Count - Rest &&
                             Rdi == Data + 0x1000 && Rip == Code)) {
-                TEST_MSG("%zu, run %d: flags %llx, not %llx, rcx %llu", I, Run,
-                         (unsigned long long)Flags, (unsigned long long)Before,
+                TEST_MSG("case %u, run %d, flags %x, expected %x, rcx %llu",
+                         (unsigned)I, Run, (unsigned)Flags, (unsigned)Before,
                          (unsigned long long)Rcx);
                 break;
             }
@@ -260,6 +337,7 @@ static void AddressSize32Registers(void)
 }
 
 TEST_LIST = {{"CompareFlagsBetweenIterations", CompareFlagsBetweenIterations},
+             {"FirstStoppingElement", FirstStoppingElement},
              {"MissingPageKeepsFlags", MissingPageKeepsFlags},
              {"AddressSize32Registers", AddressSize32Registers},
              {NULL, NULL}};
