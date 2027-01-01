@@ -3,6 +3,7 @@
  * Copyright (c) 2026 NeverD contributors
  */
 /* Modified by NeverD contributors, 2026-12-31: countdown operands. */
+/* Modified by NeverD contributors, 2026-12-31: independent register clears. */
 /* Sum a source at entry to each of p passes. For a fixed increment d
  * and initial value a, the sum is p*a + d*p*(p-1)/2. The counter is
  * already at its final value c, so use p*c + steps*p*(p+1)/2. */
@@ -95,6 +96,7 @@ static void tcg_out_countdown_double(TCGContext *s, const X86CountdownRun *run,
     int w = run->regs.wide & (1u << reg) ? P_REXW : 0;
     TCGReg passes = TCG_REG_RCX, value = TCG_REG_R8, carry = TCG_REG_RDX;
 
+    tcg_debug_assert(n > 0);
     if (!repeat) {
         tcg_out_movi(s, TCG_TYPE_I32, passes, 1);
     }
@@ -130,6 +132,11 @@ static void tcg_out_countdown_updates(TCGContext *s, const X86CountdownRun *run,
         int factor = run->factor[r];
 
         if (!(regs->written & (1u << r)) || r == regs->doubled) {
+            continue;
+        }
+        if (regs->cleared & (1u << r)) {
+            tcg_out_sti(s, TCG_TYPE_I64, 0, TCG_AREG0,
+                        offsetof(CPUX86State, regs[r]));
             continue;
         }
         tcg_debug_assert(!factor || src >= 0);
@@ -252,7 +259,10 @@ static void tcg_out_countdown_run(TCGContext *s, TranslationBlock *tb,
         tcg_out_ld(s, TCG_TYPE_I32, tmp, TCG_AREG0,
                    offsetof(X86CPU, loop_carry) - offsetof(X86CPU, env));
     } else if (dec) {
-        if (run->carry.dst != run->regs.doubled) {
+        if (run->regs.cleared & (1u << run->carry.dst)) {
+            /* SUB and XOR with equal operands both clear CF. */
+            tcg_out_movi(s, TCG_TYPE_I32, tmp, 0);
+        } else if (run->carry.dst != run->regs.doubled) {
             tcg_out_countdown_carry(s, run, count);
         }
     } else {

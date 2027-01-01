@@ -2,6 +2,7 @@
  * Copyright (c) 2026 NeverD contributors
  */
 /* Modified by NeverD contributors, 2026-12-31: countdown operands. */
+/* Modified by NeverD contributors, 2026-12-31: independent register clears. */
 #ifndef I386_SCALAR_LOOP_H
 #define I386_SCALAR_LOOP_H
 
@@ -66,6 +67,7 @@ typedef struct X86CountdownRegs {
     unsigned written, wide;
     int8_t source[CPU_NB_REGS]; /* -1 for no register addend */
     unsigned inputs, wide_inputs;
+    unsigned cleared; /* Only SUB r,r or XOR r,r, never read elsewhere */
     unsigned nonunit; /* May advance by more than one per latch */
     int progression;  /* Source advancing by a constant, if any */
     int doubled;      /* Independent destination of ADD r,r */

@@ -5,6 +5,8 @@
 /* Modified by NeverD contributors, 2026-12-28: only code of a flat segment is
    interpreted. */
 /* Modified by NeverD contributors, 2026-12-31: countdown operands. */
+/* Modified by NeverD contributors, 2026-12-31: loop and short block entry. */
+/* Modified by NeverD contributors, 2026-12-31: independent register clears. */
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "exec/exec-all.h"
@@ -992,23 +994,46 @@ bool x86_can_link_pages(CPUState *cpu)
            scalar_code_mode(cpu, env, 0);
 }
 
+/* Only a prediction. A hit never authorizes executing the cached block. */
+static inline TranslationBlock *scalar_cached_tb(CPUState *cpu,
+                                                target_ulong pc)
+{
+    TranslationBlock *tb;
+
+    /* Until the first translation the cache is uninitialized. */
+    if (cpu->tb_jmp_cache_raw) {
+        return NULL;
+    }
+    tb = atomic_read(&cpu->tb_jmp_cache[tb_jmp_cache_hash_func(cpu->uc, pc)]);
+    if (!tb || tb->pc != pc || tb->cs_base ||
+        (tb_cflags(tb) & ~CF_CLUSTER_MASK)) {
+        return NULL;
+    }
+    return tb;
+}
+
 /* A dispatcher whose page has left the TLB is often still known from its
  * own translated block. Invalidation removes stale entries from the jump
  * cache, and linking checks the block that is actually reached. */
 static unsigned cached_dispatcher(CPUState *cpu, target_ulong pc)
 {
-    TranslationBlock *tb;
+    TranslationBlock *tb = scalar_cached_tb(cpu, pc);
 
-    /* no run has translated anything yet, and the cache is not cleared */
-    if (cpu->tb_jmp_cache_raw) {
-        return 0;
-    }
-    tb = atomic_read(&cpu->tb_jmp_cache[tb_jmp_cache_hash_func(cpu->uc, pc)]);
-    if (!tb || tb->pc != pc || tb->cs_base || tb->icount != 1 ||
-        (tb_cflags(tb) & ~CF_CLUSTER_MASK)) {
-        return 0;
-    }
-    return tb->x86_register_jump;
+    return tb && tb->icount == 1 ? tb->x86_register_jump : 0;
+}
+
+static inline bool scalar_cached_loop(CPUState *cpu, target_ulong pc,
+                                      target_ulong until)
+{
+#ifdef HOST_X86_64
+    /* Only the x86-64 backend emits loop prefixes. Leave exits inside
+     * the covered instructions to the usual scalar and block checks. */
+    TranslationBlock *tb = scalar_cached_tb(cpu, pc);
+
+    return tb && tb->x86_loop_size && !tb_covers_code(tb, until);
+#else
+    return false;
+#endif
 }
 
 /* Predict a single JMP r32/r64 from resident code or an existing block
@@ -1844,6 +1869,10 @@ bool x86_run_scalar(CPUState *cpu)
     if (uc->active_hook_entries) {
         return scalar_traced_prefix(cpu, env, code64);
     }
+    /* Avoid interpreting a first pass of an already translated loop. */
+    if (!left && scalar_cached_loop(cpu, pc, until)) {
+        return false;
+    }
     while (pc != until && !scalar_exit_asked(cpu)) {
         X86ScalarInsn insn;
         unsigned offset = pc & ~TARGET_PAGE_MASK;
@@ -2044,6 +2073,29 @@ static inline void scalar_enter_short(X86ShortEntry entry, CPUX86State *env,
 }
 #endif
 
+/* Keep the interpreter off the path for a fully compiled block. The
+ * same tail executes all instructions until a native entry is ready. */
+static QEMU_NOINLINE target_ulong
+scalar_short_tail(CPUX86State *env, const X86ShortBlock *block,
+                  target_ulong until, unsigned i, void *resident)
+{
+    bool code64 = block->code64;
+
+    for (; i < block->first_live_flags; ++i) {
+        if (!scalar_execute(env, &block->ops[i], code64, &until,
+                            SCALAR_DEAD_FLAGS, resident)) {
+            g_assert_not_reached();
+        }
+    }
+    for (; i < block->count; ++i) {
+        if (!scalar_execute(env, &block->ops[i], code64, &until,
+                            SCALAR_SHORT, resident)) {
+            g_assert_not_reached();
+        }
+    }
+    return until;
+}
+
 static QEMU_NOINLINE bool scalar_short(CPUState *cpu, const uint8_t *code,
                                        uint64_t pc, uint64_t until,
                                        unsigned limit, bool code64)
@@ -2074,6 +2126,9 @@ static QEMU_NOINLINE bool scalar_short(CPUState *cpu, const uint8_t *code,
     }
     if (!match || block->code64 != code64 ||
         !scalar_bytes_equal(block->bytes, code, length)) {
+        if (!limit && scalar_cached_loop(cpu, pc, until)) {
+            return false;
+        }
         if (!scalar_prepare_short(block, code, code64, capacity, span, limit)) {
             return false;
         }
@@ -2107,17 +2162,8 @@ static QEMU_NOINLINE bool scalar_short(CPUState *cpu, const uint8_t *code,
         scalar_compile_short(cpu, block);
     }
 #endif
-    for (; i < block->first_live_flags; ++i) {
-        if (!scalar_execute(env, &block->ops[i], code64, &until,
-                            SCALAR_DEAD_FLAGS, resident)) {
-            g_assert_not_reached();
-        }
-    }
-    for (; i < block->count; ++i) {
-        if (!scalar_execute(env, &block->ops[i], code64, &until,
-                            SCALAR_SHORT, resident)) {
-            g_assert_not_reached();
-        }
+    if (i < block->count) {
+        until = scalar_short_tail(env, block, until, i, resident);
     }
     env->eip = until;
     if (limit) {
@@ -3599,6 +3645,12 @@ bool x86_plan_register_link(CPUState *cpu, const TranslationBlock *tb,
     return true;
 }
 
+static inline bool scalar_countdown_clear(const X86ScalarInsn *op)
+{
+    return (op->op == SC_SUB || op->op == SC_XOR) && !op->immediate &&
+           op->dst == op->src;
+}
+
 /* Dword writes zero-extend even for a net zero change. Retain the
  * write mask and reject destinations that change width. */
 static bool scalar_countdown_regs(X86CountdownRegs *regs,
@@ -3610,11 +3662,12 @@ static bool scalar_countdown_regs(X86CountdownRegs *regs,
     for (unsigned i = 0; i < n; ++i) {
         const X86ScalarInsn *op = &ops[i];
         unsigned mask;
+        bool clear = scalar_countdown_clear(op);
 
         /* Some other operations use dst for a constant. Check the
          * operation before using dst as a register number. */
         if (op->op != SC_INC && op->op != SC_DEC && op->op != SC_LEA &&
-            op->op != SC_ADD && op->op != SC_SUB) {
+            op->op != SC_ADD && op->op != SC_SUB && !clear) {
             return false;
         }
         mask = 1u << op->dst;
@@ -3625,7 +3678,16 @@ static bool scalar_countdown_regs(X86CountdownRegs *regs,
         if (op->op == SC_LEA && (op->indexed || op->dst != op->src)) {
             return false;
         }
-        if (op->op == SC_ADD && !op->immediate && op->dst == op->src) {
+        if (clear) {
+            /* A cleared destination can have other clears, but no
+             * additions, doublings or other writes in this run. */
+            if ((regs->written & mask) && !(regs->cleared & mask)) {
+                return false;
+            }
+            regs->cleared |= mask;
+        } else if (regs->cleared & mask) {
+            return false;
+        } else if (op->op == SC_ADD && !op->immediate && op->dst == op->src) {
             /* Any other use of this value needs the intermediate sums. */
             if (regs->doubled != op->dst &&
                 (regs->doubled >= 0 || (regs->written & mask))) {
@@ -3655,7 +3717,8 @@ static bool scalar_countdown_regs(X86CountdownRegs *regs,
             regs->wide |= mask;
         }
     }
-    if (regs->doubled >= 0 && (regs->inputs & (1u << regs->doubled))) {
+    if ((regs->inputs & regs->cleared) ||
+        (regs->doubled >= 0 && (regs->inputs & (1u << regs->doubled)))) {
         return false;
     }
 
@@ -3708,9 +3771,12 @@ static bool scalar_countdown_step(X86CountdownRun *run,
         const X86ScalarInsn *op = &ops[i];
         target_ulong change =
             op->op == SC_INC || op->op == SC_DEC ? 1 : op->value;
-        bool carry = op->op == SC_ADD || op->op == SC_SUB;
+        bool clear = scalar_countdown_clear(op);
+        bool carry = clear || op->op == SC_ADD || op->op == SC_SUB;
 
-        if (carry && !op->immediate) {
+        if (clear) {
+            change = 0;
+        } else if (carry && !op->immediate) {
             run->factor[op->dst] += op->op == SC_ADD ? 1 : -1;
             /* Include source advances since the start of this pass. */
             change = op->src == counter->dst ? -(target_ulong)run->steps
