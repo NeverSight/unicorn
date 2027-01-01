@@ -1,6 +1,8 @@
 /* Original tests of x86 code at the end of a page, NeverD contributors,
  * 2026-12-27. Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+/* Modified by NeverD contributors, 2027-01-01: register and guest values. */
+#include "test_word.h"
+#include "test_x86_lanes.h"
 
 /* The program is in the middle of a page once, and once across the end of
  * one. Nothing but its address may tell the two apart. */
@@ -148,7 +150,8 @@ static void execute(uint64_t begin, const uint8_t *code, unsigned size,
     OK(uc_mem_write(uc, begin, code, size));
     OK(uc_mem_write(uc, Data, state->data, DataSize));
     for (unsigned i = 0; i < LENGTH(registers); i++) {
-        OK(uc_reg_write(uc, registers[i], &state->regs[i]));
+        write_word(uc, registers[i], state->regs[i],
+                   registers[i] != UC_X86_REG_EFLAGS);
     }
     OK(uc_reg_write(uc, UC_X86_REG_XMM0, state->xmm[0]));
     OK(uc_reg_write(uc, UC_X86_REG_XMM1, state->xmm[1]));
@@ -177,7 +180,7 @@ static void execute(uint64_t begin, const uint8_t *code, unsigned size,
     TEST_MSG("the run ends at 0x%" PRIx64 ", not at 0x%" PRIx64, trace->begin,
              end);
     for (unsigned i = 0; i < LENGTH(registers); i++) {
-        OK(uc_reg_read(uc, registers[i], &state->regs[i]));
+        state->regs[i] = read_word(uc, registers[i]);
     }
     OK(uc_reg_read(uc, UC_X86_REG_XMM0, state->xmm[0]));
     OK(uc_reg_read(uc, UC_X86_REG_XMM1, state->xmm[1]));
@@ -215,7 +218,7 @@ static void test_x86_page_end_programs(void)
             first.xmm[i][1] = next_random(&seed);
         }
         /* A number for the addition. */
-        memcpy(first.data + 0x40, &first.xmm[1][0], 8);
+        store_x86_le(first.data + 0x40, 8, first.xmm[1][0]);
         while (size < 40) {
             const unsigned i = next_random(&seed) % (LENGTH(insns) - 1);
 
@@ -260,7 +263,8 @@ static void test_x86_page_end_faults(void)
             const bool whole = head == insns[i].size;
             const uint64_t at = PageEnd - head;
             uint64_t rax = 5, rbx = 7, rdx = 1, rdi = Data, rsi = 0;
-            uint64_t rsp = Stack + 0x800, pc, flags;
+            uint64_t rsp = Stack + 0x800, pc;
+            uint32_t flags;
             uc_engine *uc;
 
             if (insns[i].bytes[0] == '\x50' || insns[i].bytes[0] == '\x9c') {
@@ -289,7 +293,7 @@ static void test_x86_page_end_faults(void)
                              : rax == 13 && rdx == 0 && pc == at &&
                                    (flags & 0xc5) == 0x44);
             TEST_MSG("instruction %u with %u bytes: rax %" PRIu64
-                     ", rdx %" PRIu64 ", pc 0x%" PRIx64 ", flags 0x%" PRIx64,
+                     ", rdx %" PRIu64 ", pc 0x%" PRIx64 ", flags 0x%" PRIx32,
                      i, head, rax, rdx, pc, flags);
             OK(uc_close(uc));
         }
