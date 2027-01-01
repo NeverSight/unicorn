@@ -4,15 +4,19 @@
  */
 /* Modified by NeverD contributors, 2026-12-31: countdown operands. */
 /* Modified by NeverD contributors, 2026-12-31: independent register clears. */
+/* Modified by NeverD contributors, 2026-12-31: increasing loop counters. */
 /* Sum a source at entry to each of p passes. For a fixed increment d
- * and initial value a, the sum is p*a + d*p*(p-1)/2. The counter is
- * already at its final value c, so use p*c + steps*p*(p+1)/2. */
+ * and initial value a, the sum is p*a + d*p*(p-1)/2. A descending
+ * counter is already at its final value c: use p*c + steps*p*(p+1)/2. */
 static void tcg_out_countdown_sum(TCGContext *s, const X86CountdownRun *run,
                                   TCGReg count, TCGReg passes, TCGReg sum,
                                   TCGReg tmp, bool repeat)
 {
     int reg = run->regs.progression;
-    bool counter = reg == run->counter.dst;
+    /* Only descending counters have already moved to the end. The
+     * increment of an ascending counter is a regular register update. */
+    bool counter = reg == run->counter.dst &&
+                   !(run->regs.written & (1u << reg));
 
     if (!repeat) {
         if (counter) {
@@ -120,12 +124,15 @@ static void tcg_out_countdown_double(TCGContext *s, const X86CountdownRun *run,
 /* Apply a constant contribution once per pass. The sum of a changing
  * source already includes all passes, so add it after scaling. */
 static void tcg_out_countdown_updates(TCGContext *s, const X86CountdownRun *run,
-                                      TCGReg passes, TCGReg sum, TCGReg tmp,
-                                      bool repeat)
+                                      TCGReg count, bool repeat)
 {
     const X86CountdownRegs *regs = &run->regs;
-    TCGReg scaled = TCG_REG_R9;
+    TCGReg passes = TCG_REG_RCX, tmp = TCG_REG_RDX;
+    TCGReg sum = TCG_REG_R8, scaled = TCG_REG_R9;
 
+    if (regs->progression >= 0) {
+        tcg_out_countdown_sum(s, run, count, passes, sum, tmp, repeat);
+    }
     for (int r = 0; r < CPU_NB_REGS; ++r) {
         int w = regs->wide & (1u << r) ? P_REXW : 0;
         int src = regs->source[r];
@@ -160,6 +167,83 @@ static void tcg_out_countdown_updates(TCGContext *s, const X86CountdownRun *run,
         tcg_out_st(s, TCG_TYPE_I64, tmp, TCG_AREG0,
                    offsetof(CPUX86State, regs[r]));
     }
+    if (regs->doubled >= 0) {
+        tcg_out_countdown_double(s, run, repeat);
+    }
+}
+
+/* Count complete passes and leave any unprocessed trips in count. */
+static void tcg_out_count_passes(TCGContext *s, const X86CountdownRun *run,
+                                 TCGReg count, TCGReg passes, int w)
+{
+    const int decr = (int)offsetof(ArchCPU, neg.icount_decr.u32) -
+                     (int)offsetof(ArchCPU, env);
+
+    /* Bound the interval between stop checks by the same guest
+     * instruction limit as an ordinary translation block. */
+    unsigned batch = TCG_MAX_INSNS / run->insns;
+    unsigned decrement = batch * run->steps;
+    TCGLabel *again = gen_new_label(s), *done = gen_new_label(s);
+    TCGLabel *tail = gen_new_label(s);
+    tcg_out_movi(s, TCG_TYPE_I32, passes, 0);
+    if (batch > 1) {
+        tgen_arithi(s, ARITH_CMP | w, count, decrement, 0);
+        tcg_out_jxx(s, JCC_JB, tail, 1);
+    }
+    tcg_out_label(s, again, s->code_ptr);
+    tgen_arithi(s, ARITH_SUB | w, count, decrement, 0);
+    tgen_arithi(s, ARITH_ADD | P_REXW, passes, batch, 0);
+    tcg_out_modrm_offset(s, OPC_ARITH_EvIb, ARITH_CMP, TCG_AREG0, decr);
+    tcg_out8(s, 0);
+    tcg_out_jxx(s, JCC_JS, done, 1);
+    tgen_arithi(s, ARITH_CMP | w, count, decrement, 0);
+    tcg_out_jxx(s, JCC_JAE, again, 1);
+    tcg_out_label(s, tail, s->code_ptr);
+    if (batch > 1 && run->steps == 1) {
+        tgen_arithr(s, ARITH_ADD | P_REXW, passes, count);
+        tcg_out_movi(s, TCG_TYPE_I32, count, 0);
+    } else if (batch > 1) {
+        TCGLabel *rest = gen_new_label(s);
+        tcg_out_label(s, rest, s->code_ptr);
+        tgen_arithi(s, ARITH_CMP | w, count, run->steps, 0);
+        tcg_out_jxx(s, JCC_JB, done, 1);
+        tgen_arithi(s, ARITH_SUB | w, count, run->steps, 0);
+        tgen_arithi(s, ARITH_ADD | P_REXW, passes, 1, 0);
+        tcg_out_jxx(s, JCC_JMP, rest, 1);
+    }
+    tcg_out_label(s, done, s->code_ptr);
+}
+
+/* The distance is an exact multiple of the stride and the trip count
+ * fits in a signed dword. Keep it in a nonvolatile register across the
+ * entry guard and leave the last iteration to its regular translation. */
+static void tcg_out_countup_run(TCGContext *s, TranslationBlock *tb,
+                                const X86CountdownRun *run, TCGReg trips,
+                                TCGLabel *normal)
+{
+    TCGReg left = TCG_REG_RBX, passes = TCG_REG_RCX;
+
+    QEMU_BUILD_BUG_ON(36 * CPU_NB_REGS + 448 > TCG_HIGHWATER);
+    tcg_out_mov(s, TCG_TYPE_I32, left, trips);
+    if (run->regs.check_range) {
+        /* A dword source of a wide read changes exactly once per
+         * iteration by INC or DEC. Both endpoints must fit a dword. */
+        int reg = run->regs.progression;
+        int op = run->delta[reg] == 1 ? ARITH_ADD : ARITH_SUB;
+        TCGReg start = TCG_REG_RAX, end = TCG_REG_RDX;
+
+        tcg_out_ld(s, TCG_TYPE_I64, start, TCG_AREG0,
+                   offsetof(CPUX86State, regs[reg]));
+        tcg_out_mov(s, TCG_TYPE_I64, end, start);
+        tgen_arithr(s, op | P_REXW, end, left);
+        tgen_arithr(s, ARITH_OR | P_REXW, end, start);
+        tcg_out_shifti(s, SHIFT_SHR | P_REXW, end, 32);
+        tcg_out_jxx(s, JCC_JNE, normal, 0);
+    }
+    tcg_out_loop_guard(s, tb, NULL, 0, -1, false, normal);
+    tgen_arithi(s, ARITH_SUB, left, 1, 0);
+    tcg_out_count_passes(s, run, left, passes, 0);
+    tcg_out_countdown_updates(s, run, left, true);
 }
 
 /* One bounded pass of monotonic countdown branches. When the last
@@ -170,8 +254,6 @@ static void tcg_out_countdown_run(TCGContext *s, TranslationBlock *tb,
 {
     const X86CountdownRun *run = &loop->run;
     const X86ScalarInsn *counter = &run->counter;
-    const int decr = (int)offsetof(ArchCPU, neg.icount_decr.u32) -
-                     (int)offsetof(ArchCPU, env);
     int w = counter->wide ? P_REXW : 0;
     bool repeat = run->next == tb->pc;
     bool dec = counter->op == SC_DEC;
@@ -209,52 +291,14 @@ static void tcg_out_countdown_run(TCGContext *s, TranslationBlock *tb,
         tcg_out_jxx(s, JCC_JNE, normal, 0);
     }
     if (repeat) {
-        /* Bound the interval between stop checks by the same guest
-         * instruction limit as an ordinary translation block. */
-        unsigned batch = TCG_MAX_INSNS / run->insns;
-        unsigned decrement = batch * run->steps;
-        TCGLabel *again = gen_new_label(s), *done = gen_new_label(s);
-        TCGLabel *tail = gen_new_label(s);
-        tcg_out_movi(s, TCG_TYPE_I32, passes, 0);
-        if (batch > 1) {
-            tgen_arithi(s, ARITH_CMP | w, count, decrement, 0);
-            tcg_out_jxx(s, JCC_JB, tail, 1);
-        }
-        tcg_out_label(s, again, s->code_ptr);
-        tgen_arithi(s, ARITH_SUB | w, count, decrement, 0);
-        tgen_arithi(s, ARITH_ADD | P_REXW, passes, batch, 0);
-        tcg_out_modrm_offset(s, OPC_ARITH_EvIb, ARITH_CMP, TCG_AREG0, decr);
-        tcg_out8(s, 0);
-        tcg_out_jxx(s, JCC_JS, done, 1);
-        tgen_arithi(s, ARITH_CMP | w, count, decrement, 0);
-        tcg_out_jxx(s, JCC_JAE, again, 1);
-        tcg_out_label(s, tail, s->code_ptr);
-        if (batch > 1 && run->steps == 1) {
-            tgen_arithr(s, ARITH_ADD | P_REXW, passes, count);
-            tcg_out_movi(s, TCG_TYPE_I32, count, 0);
-        } else if (batch > 1) {
-            TCGLabel *rest = gen_new_label(s);
-            tcg_out_label(s, rest, s->code_ptr);
-            tgen_arithi(s, ARITH_CMP | w, count, run->steps, 0);
-            tcg_out_jxx(s, JCC_JB, done, 1);
-            tgen_arithi(s, ARITH_SUB | w, count, run->steps, 0);
-            tgen_arithi(s, ARITH_ADD | P_REXW, passes, 1, 0);
-            tcg_out_jxx(s, JCC_JMP, rest, 1);
-        }
-        tcg_out_label(s, done, s->code_ptr);
+        tcg_out_count_passes(s, run, count, passes, w);
     } else {
         tgen_arithi(s, ARITH_SUB | w, count, run->steps, 0);
     }
 
-    if (run->regs.progression >= 0) {
-        tcg_out_countdown_sum(s, run, count, passes, sum, tmp, repeat);
-    }
-    tcg_out_countdown_updates(s, run, passes, sum, tmp, repeat);
+    tcg_out_countdown_updates(s, run, count, repeat);
     tcg_out_st(s, TCG_TYPE_I64, count, TCG_AREG0,
                offsetof(CPUX86State, regs[counter->dst]));
-    if (run->regs.doubled >= 0) {
-        tcg_out_countdown_double(s, run, repeat);
-    }
     if (keep) {
         tcg_out_ld(s, TCG_TYPE_I32, tmp, TCG_AREG0,
                    offsetof(X86CPU, loop_carry) - offsetof(X86CPU, env));

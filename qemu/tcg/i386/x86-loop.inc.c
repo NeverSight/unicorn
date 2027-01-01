@@ -3,6 +3,7 @@
  * Copyright (c) 2026 NeverD contributors
  */
 /* Modified by NeverD contributors, 2026-12-31: CL shifts in loops. */
+/* Modified by NeverD contributors, 2026-12-31: increasing loop counters. */
 #include "scalar-loop.h"
 
 /* BT of a register with a constant bit number. */
@@ -556,6 +557,70 @@ static bool tcg_out_loop_shift(TCGContext *s, const X86ScalarLoop *loop,
     return true;
 }
 
+static void tcg_out_loop_finish(TCGContext *s, TranslationBlock *tb,
+                                const X86ScalarLoop *loop, const TCGReg *regs,
+                                TCGReg count, TCGLabel *normal)
+{
+    const X86ScalarInsn *latch = &loop->ops[loop->body];
+    int w = latch->wide ? P_REXW : 0;
+
+    /* Entry may observe cancellation before the remaining trip. Restore
+     * the lazy state of the last completed counter update or compare. */
+    TCGReg cc_src = loop->reversed ? count : TCG_REG_RDX;
+    TCGReg cc_dst = loop->reversed ? TCG_REG_RDX : count;
+    if (loop->limit) {
+        if (loop->bias) {
+            cc_dst = regs[loop->bias->dst];
+        }
+        tcg_out_loop_limit(s, loop->limit, TCG_REG_RDX);
+        tgen_arithr(s, w | ARITH_SUB, cc_dst, cc_src);
+    }
+    CCOp cc = latch->op == SC_DEC ? (w ? CC_OP_DECQ : CC_OP_DECL)
+                                  : (w ? CC_OP_SUBQ : CC_OP_SUBL);
+    bool flags = true;
+    if (loop->flagless) {
+        /* The LOOP instruction wrote no flag: they are those of the body's
+         * last operation that writes any, or the ones the loop was entered
+         * with, which then stay as they are. */
+        flags = loop->flags_from >= 0;
+        if (flags) {
+            const X86ScalarInsn *from = &loop->ops[loop->flags_from];
+            cc_dst = regs[from->dst];
+            switch (from->op) {
+            case SC_INC:
+                /* with the saved carry, which is where cc_src comes from */
+                cc = from->wide ? CC_OP_INCQ : CC_OP_INCL;
+                break;
+            case SC_DEC:
+                cc = from->wide ? CC_OP_DECQ : CC_OP_DECL;
+                break;
+            case SC_ADD:
+            case SC_SUB:
+                cc = from->op == SC_ADD
+                         ? (from->wide ? CC_OP_ADDQ : CC_OP_ADDL)
+                         : (from->wide ? CC_OP_SUBQ : CC_OP_SUBL);
+                tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_RDX, from->value);
+                break;
+            default:
+                cc = from->wide ? CC_OP_LOGICQ : CC_OP_LOGICL;
+                break;
+            }
+        }
+    }
+    if (flags) {
+        tcg_out_st(s, TCG_TYPE_I64, cc_src, TCG_AREG0,
+                   offsetof(CPUX86State, cc_src));
+        tcg_out_st(s, TCG_TYPE_I64, cc_dst, TCG_AREG0,
+                   offsetof(CPUX86State, cc_dst));
+        tcg_out_sti(s, TCG_TYPE_I32, cc, TCG_AREG0,
+                    offsetof(CPUX86State, cc_op));
+    }
+    tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_RAX, tb->pc);
+    tcg_out_st(s, TCG_TYPE_I64, TCG_REG_RAX, TCG_AREG0,
+               offsetof(CPUX86State, eip));
+    tcg_out_label(s, normal, s->code_ptr);
+}
+
 static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
 {
     static const TCGReg available[] = {
@@ -585,7 +650,7 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
     if (!x86_plan_loop(s->uc->cpu, tb, &part, &loop)) {
         return;
     }
-    if (loop.run.steps) {
+    if (loop.run.steps && !loop.limit) {
         tcg_out_countdown_run(s, tb, &loop);
         return;
     }
@@ -634,8 +699,6 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
     TCGType width = latch->wide ? TCG_TYPE_I64 : TCG_TYPE_I32;
     int w = latch->wide ? P_REXW : 0;
     TCGLabel *normal = gen_new_label(s);
-    TCGLabel *body = gen_new_label(s);
-    TCGLabel *spill = gen_new_label(s);
 
     tcg_out_ld(s, width, count, TCG_AREG0,
                offsetof(CPUX86State, regs[latch->dst]));
@@ -666,6 +729,15 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         tgen_arithi(s, w | ARITH_CMP, trips, INT32_MAX, 0);
         tcg_out_jxx(s, JCC_JA, normal, 0);
     }
+    if (loop.run.steps) {
+        tcg_debug_assert(loop.limit && !loop.bias && !counted);
+        tcg_out_countup_run(s, tb, &loop.run, trips, normal);
+        tcg_out_ld(s, width, count, TCG_AREG0,
+                   offsetof(CPUX86State, regs[latch->dst]));
+        tcg_out_loop_finish(s, tb, &loop, regs, count, normal);
+        return;
+    }
+
     const int record = (int)offsetof(X86CPU, loops[x86_loop_record(tb)]) -
                        (int)offsetof(X86CPU, env);
     if (loop.access & X86_LOOP_INDEXED) {
@@ -705,6 +777,8 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         }
     }
     tcg_out_loop_guard(s, tb, loop.memory, loop.access, -1, false, normal);
+    TCGLabel *body = gen_new_label(s);
+    TCGLabel *spill = gen_new_label(s);
 
     for (unsigned r = 0; r < CPU_NB_REGS; ++r) {
         if (loop.used & (1u << r)) {
@@ -922,59 +996,5 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
                     last->value, 1);
         tcg_out_modrm(s, OPC_SETCC | JCC_JB, 0, TCG_REG_EDX);
     }
-    /* Entry may observe cancellation before the remaining trip. Restore
-     * the lazy state of the last completed counter update or compare. */
-    TCGReg cc_src = loop.reversed ? count : TCG_REG_RDX;
-    TCGReg cc_dst = loop.reversed ? TCG_REG_RDX : count;
-    if (loop.limit) {
-        if (loop.bias) {
-            cc_dst = regs[loop.bias->dst];
-        }
-        tcg_out_loop_limit(s, loop.limit, TCG_REG_RDX);
-        tgen_arithr(s, w | ARITH_SUB, cc_dst, cc_src);
-    }
-    CCOp cc = latch->op == SC_DEC ? (w ? CC_OP_DECQ : CC_OP_DECL)
-                                  : (w ? CC_OP_SUBQ : CC_OP_SUBL);
-    bool flags = true;
-    if (loop.flagless) {
-        /* The LOOP instruction wrote no flag: they are those of the body's
-         * last operation that writes any, or the ones the loop was entered
-         * with, which then stay as they are. */
-        flags = loop.flags_from >= 0;
-        if (flags) {
-            const X86ScalarInsn *from = &loop.ops[loop.flags_from];
-            cc_dst = regs[from->dst];
-            switch (from->op) {
-            case SC_INC:
-                /* with the saved carry, which is where cc_src comes from */
-                cc = from->wide ? CC_OP_INCQ : CC_OP_INCL;
-                break;
-            case SC_DEC:
-                cc = from->wide ? CC_OP_DECQ : CC_OP_DECL;
-                break;
-            case SC_ADD:
-            case SC_SUB:
-                cc = from->op == SC_ADD
-                         ? (from->wide ? CC_OP_ADDQ : CC_OP_ADDL)
-                         : (from->wide ? CC_OP_SUBQ : CC_OP_SUBL);
-                tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_RDX, from->value);
-                break;
-            default:
-                cc = from->wide ? CC_OP_LOGICQ : CC_OP_LOGICL;
-                break;
-            }
-        }
-    }
-    if (flags) {
-        tcg_out_st(s, TCG_TYPE_I64, cc_src, TCG_AREG0,
-                   offsetof(CPUX86State, cc_src));
-        tcg_out_st(s, TCG_TYPE_I64, cc_dst, TCG_AREG0,
-                   offsetof(CPUX86State, cc_dst));
-        tcg_out_sti(s, TCG_TYPE_I32, cc, TCG_AREG0,
-                    offsetof(CPUX86State, cc_op));
-    }
-    tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_RAX, tb->pc);
-    tcg_out_st(s, TCG_TYPE_I64, TCG_REG_RAX, TCG_AREG0,
-               offsetof(CPUX86State, eip));
-    tcg_out_label(s, normal, s->code_ptr);
+    tcg_out_loop_finish(s, tb, &loop, regs, count, normal);
 }

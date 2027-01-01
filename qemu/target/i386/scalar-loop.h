@@ -3,6 +3,7 @@
  */
 /* Modified by NeverD contributors, 2026-12-31: countdown operands. */
 /* Modified by NeverD contributors, 2026-12-31: independent register clears. */
+/* Modified by NeverD contributors, 2026-12-31: increasing loop counters. */
 #ifndef I386_SCALAR_LOOP_H
 #define I386_SCALAR_LOOP_H
 
@@ -76,7 +77,8 @@ typedef struct X86CountdownRegs {
 
 /* Consecutive JNE latches can test the same decreasing register before
  * reaching a common slow exit. Combine the updates only on a path
- * proved to take every branch up to the final latch. */
+ * proved to take every branch up to the final latch. With a final
+ * compare, the increment itself belongs to the accumulated updates. */
 typedef struct X86CountdownRun {
     X86ScalarInsn counter;
     X86CountdownRegs regs;
