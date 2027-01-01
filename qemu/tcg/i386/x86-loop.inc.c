@@ -5,6 +5,7 @@
 /* Modified by NeverD contributors, 2026-12-31: CL shifts in loops. */
 /* Modified by NeverD contributors, 2026-12-31: increasing loop counters. */
 /* Modified by NeverD contributors, 2027-01-01: signed low-part adds. */
+/* Modified by NeverD contributors, 2027-01-01: shared comparison flags. */
 #include "scalar-loop.h"
 
 /* BT of a register with a constant bit number. */
@@ -683,6 +684,74 @@ static void tcg_out_signed_add(TCGContext *s, const X86ScalarInsn *mov,
     tcg_out_modrm(s, opc, dst, dst);
 }
 
+/* Reverse a condition on a register comparison by flipping these
+ * bits. A and BE can use CF alone. G and LE no longer need ZF and
+ * E and NE are symmetric. Other readers keep the original order. */
+static int loop_condition_flip(unsigned condition)
+{
+    switch (condition | 1) {
+    case X86_CONDITION_A:
+        return X86_CONDITION_A ^ X86_CONDITION_B;
+    case X86_CONDITION_G:
+        return X86_CONDITION_G ^ X86_CONDITION_L;
+    case X86_CONDITION_NE:
+        return 0;
+    default:
+        return -1;
+    }
+}
+
+static void loop_reverse_compares(X86ScalarLoop *loop)
+{
+    unsigned sources = loop->flag_sources;
+
+    if (!loop->limit || loop->before || loop->bias || loop->memory ||
+        loop->select || loop->joins || loop->flagless || loop->table_ops) {
+        return;
+    }
+    while (sources) {
+        unsigned i = ctz32(sources);
+        X86ScalarInsn *cmp = &loop->ops[i];
+        bool benefit = false;
+        unsigned j, end;
+        uint8_t tmp;
+
+        sources &= sources - 1;
+        if (cmp->op != SC_CMP || cmp->immediate) {
+            continue;
+        }
+        /* The planner records every source used by CMOV and SETcc.
+         * The latch writes fresh flags. Check every reader in between
+         * before changing either the comparison or its conditions. */
+        end = sources ? ctz32(sources) : loop->body;
+        for (j = i + 1; j < end; ++j) {
+            const X86ScalarInsn *op = &loop->ops[j];
+            if (op->op == SC_ADC || op->op == SC_SBB) {
+                break;
+            }
+            if (op->op == SC_CMOV || op->op == SC_SETCC) {
+                int mask = loop_condition_flip(op->condition);
+                if (mask < 0) {
+                    break;
+                }
+                benefit |= (op->condition | 1) == X86_CONDITION_A;
+            }
+        }
+        if (j != end || !benefit) {
+            continue;
+        }
+        tmp = cmp->src;
+        cmp->src = cmp->dst;
+        cmp->dst = tmp;
+        for (j = i + 1; j < end; ++j) {
+            X86ScalarInsn *op = &loop->ops[j];
+            if (op->op == SC_CMOV || op->op == SC_SETCC) {
+                op->condition ^= loop_condition_flip(op->condition);
+            }
+        }
+    }
+}
+
 static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
 {
     static const TCGReg available[] = {
@@ -845,6 +914,9 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
 
     if (!counted && !s->uc->active_hook_entries) {
         signed_adds = loop_signed_adds(&loop, &narrow);
+        if (loop.flag_sources) {
+            loop_reverse_compares(&loop);
+        }
     }
 
     for (unsigned r = 0; r < CPU_NB_REGS; ++r) {
