@@ -4,6 +4,7 @@
  */
 /* Modified by NeverD contributors, 2026-12-31: CL shifts in loops. */
 /* Modified by NeverD contributors, 2026-12-31: increasing loop counters. */
+/* Modified by NeverD contributors, 2027-01-01: signed low-part adds. */
 #include "scalar-loop.h"
 
 /* BT of a register with a constant bit number. */
@@ -621,6 +622,67 @@ static void tcg_out_loop_finish(TCGContext *s, TranslationBlock *tb,
     tcg_out_label(s, normal, s->code_ptr);
 }
 
+/* A register plus its own signed low k bits has the same upper bits.
+ * For the unsigned low part r, r + sign_extend(r) is 2r or 2r - 2^k,
+ * always in [0, 2^k). A byte or word ADD can therefore run alongside
+ * the MOVSX. Require a straight body with no use of the ADD flags. */
+static unsigned loop_signed_adds(const X86ScalarLoop *loop, unsigned *narrow)
+{
+    unsigned dwords = 0, qwords = 0, clear = 0;
+    bool wide = false;
+
+    if (!loop->limit || loop->bias || loop->before || loop->access ||
+        loop->joins || loop->select || loop->flag_sources || loop->count_cl ||
+        loop->memory || loop->table_ops || loop->vectors || loop->flagless) {
+        return 0;
+    }
+    for (unsigned i = 0; i < loop->body; ++i) {
+        const X86ScalarInsn *mov = &loop->ops[i];
+        const X86ScalarInsn *add = mov + 1;
+
+        wide |= mov->wide || mov->op == SC_MOVSXD;
+        if ((mov->op != SC_MOVSX8 && mov->op != SC_MOVSX16) ||
+            i + 1 == loop->body || add->op != SC_ADD || add->immediate ||
+            add->wide != mov->wide || mov->dst == mov->src ||
+            add->dst != mov->src || add->src != mov->dst) {
+            continue;
+        }
+        if (mov->wide) {
+            qwords |= 1u << i;
+        } else {
+            dwords |= 1u << i;
+            clear |= 1u << add->dst;
+        }
+    }
+    /* A dword ADD also clears the high half. Do so on load only when
+     * no body instruction can read or replace it with nonzero bits.
+     * The register-only loop executes a full body before any spill. */
+    if (wide) {
+        return qwords;
+    }
+    *narrow = clear;
+    return dwords;
+}
+
+static void tcg_out_signed_add(TCGContext *s, const X86ScalarInsn *mov,
+                               const TCGReg *regs)
+{
+    const X86ScalarInsn *next = mov + 2;
+    TCGReg dst = regs[mov->src];
+    int opc = mov->op == SC_MOVSX8 ? OPC_ARITH_EbGb | P_REXB_R | P_REXB_RM
+                                    : OPC_ARITH_EvGv | P_DATA16;
+
+    /* Keep the extended value unless the next instruction overwrites
+     * it from another register. The latch cannot be an extension. */
+    if ((next->op != SC_MOVZX8 && next->op != SC_MOVZX16 &&
+         next->op != SC_MOVSX8 && next->op != SC_MOVSX16) ||
+        next->dst != mov->dst || next->src == mov->dst) {
+        tcg_out_loop_op(s, mov, regs, regs[mov->dst], false, TCG_REG_RAX,
+                        -1, 0, 0);
+    }
+    tcg_out_modrm(s, opc, dst, dst);
+}
+
 static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
 {
     static const TCGReg available[] = {
@@ -779,10 +841,16 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
     tcg_out_loop_guard(s, tb, loop.memory, loop.access, -1, false, normal);
     TCGLabel *body = gen_new_label(s);
     TCGLabel *spill = gen_new_label(s);
+    unsigned narrow = 0, signed_adds = 0;
+
+    if (!counted && !s->uc->active_hook_entries) {
+        signed_adds = loop_signed_adds(&loop, &narrow);
+    }
 
     for (unsigned r = 0; r < CPU_NB_REGS; ++r) {
         if (loop.used & (1u << r)) {
-            tcg_out_ld(s, TCG_TYPE_I64, regs[r], TCG_AREG0,
+            TCGType type = (narrow & (1u << r)) ? TCG_TYPE_I32 : TCG_TYPE_I64;
+            tcg_out_ld(s, type, regs[r], TCG_AREG0,
                        offsetof(CPUX86State, regs[r]));
         }
         if (loop.vectors & (1u << r)) {
@@ -881,6 +949,11 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         if (loop.joins & (1u << i)) {
             tcg_out_label(s, join, s->code_ptr);
             join = NULL;
+        }
+        if (signed_adds & (1u << i)) {
+            tcg_out_signed_add(s, &loop.ops[i], regs);
+            ++i;
+            continue;
         }
         if (have_bmi2 && loop.count_cl &&
             tcg_out_loop_shift(s, &loop, regs, &i)) {
