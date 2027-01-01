@@ -10,6 +10,7 @@
 /* Modified by NeverD contributors, 2026-12-31: shift dependencies in loops. */
 /* Modified by NeverD contributors, 2026-12-31: live register views. */
 /* Modified by NeverD contributors, 2026-12-31: countdown operands. */
+/* Modified by NeverD contributors, 2026-12-31: loop re-entry and short blocks. */
 #include "test_x86_lanes.h"
 
 enum { Code = 0x1000, Page = 0x1000, Data = 0x4000, RegisterCount = 16 };
@@ -1094,6 +1095,49 @@ static void test_resident_ram(void)
         OK(uc_emu_start(uc, Code, Code + sizeof(chain), 0, 0));
         TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 210);
     }
+    OK(uc_close(uc));
+}
+
+/* The register prefix sets carry. The remaining INC preserves it and the
+ * final store uses the address from the current call. */
+static void test_resident_tail(void)
+{
+    const uint8_t code[] = {0x01, 0xf0,  /* ADD EAX,ESI */
+                            0x01, 0xd8,  /* ADD EAX,EBX */
+                            0xff, 0xc2,  /* INC EDX */
+                            0x89, 0x17}; /* MOV [RDI],EDX */
+    const uint64_t end = Code + sizeof(code);
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    write_reg(uc, UC_X86_REG_RBX, 1, true);
+    for (unsigned i = 0; i < 48; ++i) {
+        uint64_t addr = Data + Page - 4 * (1 + (i & 1));
+        uint8_t saved[4], expected[4] = {0x78, 0x56, 0x34, 0x12};
+        uint32_t d = i & 2 ? UINT32_MAX : 0x12345677;
+        if (i & 2) {
+            memset(expected, 0, sizeof(expected));
+        }
+        write_reg(uc, UC_X86_REG_RAX, UINT64_C(0x100000000), true);
+        write_reg(uc, UC_X86_REG_RSI, i & 1 ? UINT32_MAX : 1, true);
+        write_reg(uc, UC_X86_REG_RDX, d, true);
+        write_reg(uc, UC_X86_REG_RDI, addr, true);
+        OK(uc_emu_start(uc, Code, end, 0, i & 1 ? 4 : 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == end);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RAX, true) == (i & 1 ? 0 : 2));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RDX, true) == (uint32_t)(d + 1));
+        TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) ==
+                   ((i & 2 ? 0x54 : 4) | (i & 1)));
+        OK(uc_mem_read(uc, addr, saved, sizeof(saved)));
+        TEST_CHECK(memcmp(saved, expected, sizeof(saved)) == 0);
+    }
+    OK(uc_mem_protect(uc, Data, Page, UC_PROT_READ));
+    uc_assert_err(UC_ERR_WRITE_PROT, uc_emu_start(uc, Code, end, 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == Code + 6);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RDX, true) == 1);
     OK(uc_close(uc));
 }
 
@@ -6037,6 +6081,142 @@ static void test_countdown_doubling(void)
     }
 }
 
+/* Re-enter a two-branch countdown after changing its second block.
+ * Exercise a new exit, a one-instruction budget and the fetch permissions
+ * while the start address stays the same. */
+static void test_countdown_reentry(void)
+{
+    uint8_t code[] = {1, 0xd8, 0xff, 0xc9, 0x75, 2,    0xeb, 8,
+                      1, 0xda, 0xff, 0xc9, 0x75, 0xf2, 0xeb, 0};
+    const uint64_t end = Code + sizeof(code);
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    write_reg(uc, UC_X86_REG_EBX, 5, false);
+    for (unsigned i = 0; i < 6; ++i) {
+        if (i == 2) {
+            code[8] = 0x29; /* SUB EDX,EBX */
+            OK(uc_mem_write(uc, Code + 8, code + 8, 1));
+        }
+        if (i == 5) {
+            OK(uc_mem_unmap(uc, Code, Page));
+            OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+            code[8] = 1;
+            OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        }
+        write_reg(uc, UC_X86_REG_EAX, 0, false);
+        write_reg(uc, UC_X86_REG_EDX, 100, false);
+        write_reg(uc, UC_X86_REG_ECX, 18, false);
+        uint64_t pc = Code;
+        if (i == 3) {
+            OK(uc_emu_start(uc, pc, Code + 8, 0, 0));
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == Code + 8);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 5);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == 17);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) == 100);
+            pc = Code + 8;
+        }
+        if (i == 4) {
+            OK(uc_mem_protect(uc, Code, Page, UC_PROT_READ | UC_PROT_WRITE));
+            uc_assert_err(UC_ERR_FETCH_PROT, uc_emu_start(uc, pc, end, 0, 0));
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 0);
+            OK(uc_mem_protect(uc, Code, Page, UC_PROT_ALL));
+            OK(uc_emu_start(uc, pc, end, 0, 1));
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == Code + 2);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 5);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == 18);
+            pc = Code + 2;
+        }
+        OK(uc_emu_start(uc, pc, end, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 45);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) ==
+                   (code[8] == 1 ? 145 : 55));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == 0);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == end);
+    }
+    OK(uc_close(uc));
+}
+
+/* The last ADD EDX,EBX carries when EDX starts at -18. A following
+ * register clear replaces that carry, while INC and DEC preserve it.
+ * Reads or other writes of EAX must still see the intermediate values. */
+static void test_countdown_clear(void)
+{
+    /* Enter from above so the first clear also has to zero the high word. */
+    const uint8_t enter[] = {0xeb, 0xbe};
+    const struct {
+        uint8_t ops[4];
+        uint32_t a, d, carry;
+    } cases[] = {{{0x29, 0xc0, 0xff, 0xca}, 0, -36u, 0},
+                 {{0x31, 0xc0, 0xff, 0xc2}, 0, 0, 0},
+                 {{0x01, 0xda, 0x31, 0xc0}, 0, 0, 0},
+                 {{0x31, 0xc0, 0x01, 0xda}, 0, 0, 1},
+                 {{0x01, 0xc2, 0x29, 0xc0}, 0, -15u, 0},
+                 {{0x29, 0xc0, 0x01, 0xc2}, 0, -18u, 0},
+                 {{0x31, 0xc0, 0xff, 0xc0}, 1, -18u, 0},
+                 {{0xff, 0xc0, 0x29, 0xc0}, 0, -18u, 0},
+                 {{0x01, 0xc0, 0x31, 0xc0}, 0, -18u, 0},
+                 {{0x48, 0x83, 0xe8, 1}, -15u, -18u, 0},
+                 {{0x31, 0xd8, 0xff, 0xc2}, 3, 0, 0},
+                 {{0x31, 0xc0, 0x29, 0xd2}, 0, 0, 0},
+                 {{0x29, 0xc0, 0x01, 0xd2}, 0, -18u << 18, 1}};
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        uint8_t code[] = {0, 0, 0, 0, 0xff, 0xc9, 0x75, 0xf8};
+        uc_engine *uc;
+
+        memcpy(code, cases[i].ops, sizeof(cases[i].ops));
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        OK(uc_mem_write(uc, Code + 64, enter, sizeof(enter)));
+        for (unsigned j = 0; j < 2; ++j) {
+            write_reg(uc, UC_X86_REG_RAX, UINT64_C(0x100000003), true);
+            write_reg(uc, UC_X86_REG_RBX, 1, true);
+            write_reg(uc, UC_X86_REG_RCX, 18, true);
+            write_reg(uc, UC_X86_REG_RDX, -18u, true);
+            write_reg(uc, UC_X86_REG_EFLAGS, 3, false);
+            OK(uc_emu_start(uc, j ? Code : Code + 64, Code + sizeof(code), 0,
+                            0));
+            TEST_CHECK(read_reg(uc, UC_X86_REG_RAX, true) == cases[i].a);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_RDX, true) == cases[i].d);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_RCX, true) == 0);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) ==
+                       Code + sizeof(code));
+            TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) ==
+                       (0x44 | cases[i].carry));
+        }
+        OK(uc_close(uc));
+    }
+}
+
+/* In Group 1, /5 and /6 identify SUB and XOR. Matching the register
+ * number in the other ModR/M field does not make these register clears. */
+static void test_countdown_immediates(void)
+{
+    const uint8_t code[] = {0x83, 0xed, 1, /* SUB EBP,1 */
+                            0x83, 0xf6, 1, /* XOR ESI,1 */
+                            0xff, 0xc9, 0x75, 0xf6};
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    for (unsigned i = 0; i < 2; ++i) {
+        write_reg(uc, UC_X86_REG_RBP, UINT64_C(0x100000011), true);
+        write_reg(uc, UC_X86_REG_RSI, UINT64_C(0x200000013), true);
+        write_reg(uc, UC_X86_REG_RCX, 18 + i, true);
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RBP, true) == UINT32_MAX - i);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RSI, true) == (19 ^ i));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RCX, true) == 0);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == Code + sizeof(code));
+        TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) == 0x44);
+    }
+    OK(uc_close(uc));
+}
+
 static void test_forward_countdown_fault(void)
 {
     const uint8_t code[] = {
@@ -7231,6 +7411,9 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"countdown_sources", test_countdown_sources},
              {"countdown_range", test_countdown_range},
              {"countdown_doubling", test_countdown_doubling},
+             {"countdown_reentry", test_countdown_reentry},
+             {"countdown_clear", test_countdown_clear},
+             {"countdown_immediates", test_countdown_immediates},
              {"countdown_sums", test_countdown_sums},
              {"indirect_register_loop", test_indirect_register_loop},
              {"indirect_unlinked", test_indirect_unlinked},
@@ -7250,6 +7433,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"step_code_changes", test_step_code_changes},
              {"resident_programs", test_resident_programs},
              {"resident_sites", test_resident_sites},
+             {"resident_tail", test_resident_tail},
              {"resident_flags", test_resident_flags},
              {"resident_ram", test_resident_ram},
              {"gpr_views", test_gpr_views},
