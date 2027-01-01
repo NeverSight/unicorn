@@ -18,7 +18,7 @@
  * Modified by NeverD contributors, 2026-12-29: request links for indirect
  * branches on x86.
  * Modified by NeverD contributors, 2027-01-01: keep generic indirect exits
- * read-only while running generated code.
+ * read-only while running generated code; preserve the caller of stop checks.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -405,6 +405,8 @@ void uc_ask(CPUArchState *env, target_ulong pc, uint32_t what,
 {
     uc_engine *uc = env->uc;
     const bool entry = what & UC_ASK_ENTRY;
+
+    uc_keep_caller(retaddr);
 
 #ifdef TARGET_I386
     if (what == UC_ASK_BAKED) {

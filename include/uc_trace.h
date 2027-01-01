@@ -4,12 +4,26 @@
 /* Modified by NeverD contributors, 2026-12-19: shared trace dispatch. */
 /* Modified by NeverD contributors, 2026-12-25: every hook is told of code
  * that runs before a stop.
- * Modified by NeverD contributors, 2026-12-26: fewer tests around a hook. */
+ * Modified by NeverD contributors, 2026-12-26: fewer tests around a hook.
+ * Modified by NeverD contributors, 2027-01-01: pin the translated caller
+ * before a stop check or a block callback. */
 #ifndef UNICORN_UC_TRACE_H
 #define UNICORN_UC_TRACE_H
 
 #include "uc_priv.h"
 #include "tcg/tcg-apple-jit.h"
+
+/* Apple Clang can sink GETPC() into an outlined cold function, whose
+ * return address is in the helper rather than the translated block.
+ * Use the address before branching, without emitting a host instruction. */
+static inline QEMU_ALWAYS_INLINE void uc_keep_caller(uintptr_t retaddr)
+{
+#if defined(__APPLE__) && defined(__aarch64__) && defined(__clang__)
+    __asm__ volatile("" : : "r"(retaddr));
+#else
+    (void)retaddr;
+#endif
+}
 
 /* Whether the run leaves in front of what the next hook would be told of.
  * Another thread that stops it may not have raised the exit flag yet. Without

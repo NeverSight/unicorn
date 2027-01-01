@@ -19,6 +19,8 @@
  * takes only the address of a page.
  * Modified by NeverD contributors, 2026-12-29: respect pending code changes
  * in counted block callbacks.
+ * Modified by NeverD contributors, 2027-01-01: retain the block caller
+ * across an outlined callback.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -74,20 +76,22 @@ static inline QEMU_ALWAYS_INLINE void x86_count_block(CPUX86State *env,
     const TranslationBlock *tb = opaque;
     uc_engine *uc = env->uc;
     size_t left = uc->emu_count - uc->emu_counter;
+    const uintptr_t retaddr = GETPC();
 
+    uc_keep_caller(retaddr);
     if (likely(left >= tb->icount)) {
         /* Do not charge the block if its observer stops or redirects
          * execution. A shorter retry must report its own byte length. */
         if (uc->hook_mask & UC_HOOK_BIT(BLOCK)) {
             env->eip = x86_code_offset(tb->pc, tb->cs_base);
             uc_dispatch_trace(uc, UC_HOOK_BLOCK_IDX, tb->pc, tb->size,
-                              GETPC());
+                              retaddr);
             if (cpu_loop_exit_requested(uc->cpu) && !uc_smc_waits(uc)) {
                 helper_check_stop(env);
             }
         }
         if (icount && (uc->hook_mask & UC_HOOK_BIT(BLOCK_ICOUNT))) {
-            x86_count_block_icount(env, tb, GETPC());
+            x86_count_block_icount(env, tb, retaddr);
         }
         uc->emu_counter += tb->icount;
         return;
