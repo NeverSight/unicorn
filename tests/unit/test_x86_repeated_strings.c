@@ -4,6 +4,7 @@
  * stepping the instructions with TF and by faulting them. */
 /* Modified by NeverD contributors, 2026-12-27: comparisons that end at a
  * missing page. */
+/* Modified by NeverD contributors, 2027-01-01: EFLAGS buffer width. */
 #include "unicorn_test.h"
 #include <string.h>
 
@@ -33,7 +34,7 @@ static void CompareFlagsBetweenIterations(void)
         uint8_t SourceFill, TargetFill;
         int Index; /* target byte that differs from the fill, or -1 */
         uint8_t Value;
-        uint64_t Flags; /* flags & 0x8d5 when the instruction ends */
+        uint32_t Flags; /* flags & 0x8d5 when the instruction ends */
         uint64_t Rcx;
     } Cases[] = {
         {"RepeScan", {0xf3, 0xae}, 2, 100, 0x41, 0, 0x41, 5, 0x42, 0x095, 94},
@@ -76,7 +77,8 @@ static void CompareFlagsBetweenIterations(void)
     for (size_t I = 0; I < sizeof(Cases) / sizeof(Cases[0]); ++I) {
         uint8_t Source[256], Target[256];
         uint64_t Rcx = Cases[I].Count, Rsi = Data, Rdi = Data + 0x100;
-        uint64_t Rax = Cases[I].Rax, Flags = 0xad7, Rip = 0;
+        uint64_t Rax = Cases[I].Rax, Rip = 0;
+        uint32_t Flags = 0xad7;
         uc_engine *UC;
         int Steps = 0;
 
@@ -141,8 +143,8 @@ static void MissingPageKeepsFlags(void)
             const uint64_t Count = 200, Rest = 64 / (Size == 3 ? 8 : 1);
             uint64_t Rcx = Count, Rsi = Data, Rdi = Data + 0x1000 - 64;
             uint64_t Rax = I == 2 ? 0 : 0x41, Rip = 0;
-            uint64_t Flags = Run & 1 ? 0xad7 : 0x202;
-            const uint64_t Before = Flags;
+            uint32_t Flags = Run & 1 ? 0xad7 : 0x202;
+            const uint32_t Before = Flags;
 
             OK(uc_reg_write(UC, UC_X86_REG_RCX, &Rcx));
             OK(uc_reg_write(UC, UC_X86_REG_RSI, &Rsi));
@@ -157,8 +159,8 @@ static void MissingPageKeepsFlags(void)
             OK(uc_reg_read(UC, UC_X86_REG_EFLAGS, &Flags));
             if (!TEST_CHECK(Flags == Before && Rcx == Count - Rest &&
                             Rdi == Data + 0x1000 && Rip == Code)) {
-                TEST_MSG("%zu, run %d: flags %llx, not %llx, rcx %llu", I, Run,
-                         (unsigned long long)Flags, (unsigned long long)Before,
+                TEST_MSG("case %u, run %d, flags %x, expected %x, rcx %llu",
+                         (unsigned)I, Run, (unsigned)Flags, (unsigned)Before,
                          (unsigned long long)Rcx);
                 break;
             }
