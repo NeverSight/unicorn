@@ -2,29 +2,47 @@
  * Register updates on repeated conditional paths in the x86-64 TCG backend.
  * Copyright (c) 2026 NeverD contributors
  */
-/* Sum the counter at entry to each completed pass. With p passes, k
- * decrements per pass and final value c, the sum is p*c + k*p*(p+1)/2.
- * Halve the even factor of p*(p-1) before multiplying to retain every
- * low bit on overflow. Adding p gives the triangular number for p. */
+/* Modified by NeverD contributors, 2026-12-31: countdown operands. */
+/* Sum a source at entry to each of p passes. For a fixed increment d
+ * and initial value a, the sum is p*a + d*p*(p-1)/2. The counter is
+ * already at its final value c, so use p*c + steps*p*(p+1)/2. */
 static void tcg_out_countdown_sum(TCGContext *s, const X86CountdownRun *run,
                                   TCGReg count, TCGReg passes, TCGReg sum,
                                   TCGReg tmp, bool repeat)
 {
+    int reg = run->regs.progression;
+    bool counter = reg == run->counter.dst;
+
     if (!repeat) {
-        tcg_out_modrm_offset(s, OPC_LEA | P_REXW, sum, count, run->steps);
+        if (counter) {
+            tcg_out_modrm_offset(s, OPC_LEA | P_REXW, sum, count, run->steps);
+        } else {
+            tcg_out_ld(s, TCG_TYPE_I64, sum, TCG_AREG0,
+                       offsetof(CPUX86State, regs[reg]));
+        }
         return;
     }
+    /* Halve the even factor before multiplying to retain every low bit. */
     tcg_out_mov(s, TCG_TYPE_I64, sum, passes);
     tcg_out_shifti(s, SHIFT_SHR | P_REXW, sum, 1);
     tcg_out_modrm_offset(s, OPC_LEA | P_REXW, tmp, passes, -1);
     tgen_arithi(s, ARITH_OR | P_REXW, tmp, 1, 0);
     tcg_out_modrm(s, OPC_IMUL_GvEv | P_REXW, sum, tmp);
-    tgen_arithr(s, ARITH_ADD | P_REXW, sum, passes);
-    if (run->steps != 1) {
-        tcg_out_modrm(s, OPC_IMUL_GvEvIz | P_REXW, sum, sum);
-        tcg_out32(s, run->steps);
+    if (counter) {
+        tgen_arithr(s, ARITH_ADD | P_REXW, sum, passes);
+        if (run->steps != 1) {
+            tcg_out_modrm(s, OPC_IMUL_GvEvIz | P_REXW, sum, sum);
+            tcg_out32(s, run->steps);
+        }
+        tcg_out_mov(s, TCG_TYPE_I64, tmp, count);
+    } else {
+        if (run->delta[reg] != 1) {
+            tcg_out_movi(s, TCG_TYPE_I64, tmp, run->delta[reg]);
+            tcg_out_modrm(s, OPC_IMUL_GvEv | P_REXW, sum, tmp);
+        }
+        tcg_out_ld(s, TCG_TYPE_I64, tmp, TCG_AREG0,
+                   offsetof(CPUX86State, regs[reg]));
     }
-    tcg_out_mov(s, TCG_TYPE_I64, tmp, count);
     tcg_out_modrm(s, OPC_IMUL_GvEv | P_REXW, tmp, passes);
     tgen_arithr(s, ARITH_ADD | P_REXW, sum, tmp);
 }
@@ -49,12 +67,92 @@ static void tcg_out_countdown_carry(TCGContext *s, const X86CountdownRun *run,
     if (op->immediate) {
         tgen_arithi(s, test | w, result, op->value, 1);
     } else {
-        tcg_out_modrm_offset(s, OPC_LEA | w, source, count,
-                             run->steps - run->carry_step);
+        if (op->src == run->counter.dst) {
+            tcg_out_modrm_offset(s, OPC_LEA | w, source, count,
+                                 run->steps - run->carry_step);
+        } else if (run->after_source) {
+            tcg_out_movi(s, TCG_TYPE_I64, source, -run->after_source);
+            tcg_out_modrm_offset(s, OPC_ARITH_GvEv | w, source, TCG_AREG0,
+                                 offsetof(CPUX86State, regs[op->src]));
+        } else {
+            tcg_out_ld(s, w ? TCG_TYPE_I64 : TCG_TYPE_I32, source, TCG_AREG0,
+                       offsetof(CPUX86State, regs[op->src]));
+        }
         tgen_arithr(s, test | w, result, source);
     }
     tcg_out_modrm(s, OPC_SETCC | JCC_JB, 0, result);
     tcg_out_ext8u(s, result, result);
+}
+
+/* Evaluate k doublings as a shift by k-1 and one final ADD for CF.
+ * For k above the width both outputs are zero. Test the pass count
+ * before multiplying it, so even a wrapped shift count is harmless. */
+static void tcg_out_countdown_double(TCGContext *s, const X86CountdownRun *run,
+                                     bool repeat)
+{
+    int reg = run->regs.doubled;
+    int n = run->factor[reg];
+    int w = run->regs.wide & (1u << reg) ? P_REXW : 0;
+    TCGReg passes = TCG_REG_RCX, value = TCG_REG_R8, carry = TCG_REG_RDX;
+
+    if (!repeat) {
+        tcg_out_movi(s, TCG_TYPE_I32, passes, 1);
+    }
+    tcg_out_movi(s, TCG_TYPE_I32, carry, 0);
+    tcg_out_ld(s, w ? TCG_TYPE_I64 : TCG_TYPE_I32, value, TCG_AREG0,
+               offsetof(CPUX86State, regs[reg]));
+    tgen_arithi(s, ARITH_CMP | P_REXW, passes, (w ? 64 : 32) / n, 0);
+    tcg_out_cmov(s, TCG_COND_GTU, w, value, carry);
+    if (n != 1) {
+        tcg_out_modrm(s, OPC_IMUL_GvEvIz, passes, passes);
+        tcg_out32(s, n);
+    }
+    tgen_arithi(s, ARITH_SUB, passes, 1, 0);
+    tcg_out_modrm(s, OPC_SHIFT_cl | w, SHIFT_SHL, value);
+    tgen_arithr(s, ARITH_ADD | w, value, value);
+    tcg_out_modrm(s, OPC_SETCC | JCC_JB, 0, carry);
+    tcg_out_st(s, TCG_TYPE_I64, value, TCG_AREG0,
+               offsetof(CPUX86State, regs[reg]));
+}
+
+/* Apply a constant contribution once per pass. The sum of a changing
+ * source already includes all passes, so add it after scaling. */
+static void tcg_out_countdown_updates(TCGContext *s, const X86CountdownRun *run,
+                                      TCGReg passes, TCGReg sum, TCGReg tmp,
+                                      bool repeat)
+{
+    const X86CountdownRegs *regs = &run->regs;
+    TCGReg scaled = TCG_REG_R9;
+
+    for (int r = 0; r < CPU_NB_REGS; ++r) {
+        int w = regs->wide & (1u << r) ? P_REXW : 0;
+        int src = regs->source[r];
+        int factor = run->factor[r];
+
+        if (!(regs->written & (1u << r)) || r == regs->doubled) {
+            continue;
+        }
+        tcg_debug_assert(!factor || src >= 0);
+        tcg_out_movi(s, w ? TCG_TYPE_I64 : TCG_TYPE_I32, tmp, run->delta[r]);
+        if (factor && src != regs->progression) {
+            tcg_out_modrm_offset(s, OPC_IMUL_GvEvIz | w, scaled, TCG_AREG0,
+                                 offsetof(CPUX86State, regs[src]));
+            tcg_out32(s, factor);
+            tgen_arithr(s, ARITH_ADD | w, tmp, scaled);
+        }
+        if (repeat) {
+            tcg_out_modrm(s, OPC_IMUL_GvEv | w, tmp, passes);
+        }
+        if (factor && src == regs->progression) {
+            tcg_out_modrm(s, OPC_IMUL_GvEvIz | w, scaled, sum);
+            tcg_out32(s, factor);
+            tgen_arithr(s, ARITH_ADD | w, tmp, scaled);
+        }
+        tcg_out_modrm_offset(s, OPC_ARITH_GvEv | w, tmp, TCG_AREG0,
+                             offsetof(CPUX86State, regs[r]));
+        tcg_out_st(s, TCG_TYPE_I64, tmp, TCG_AREG0,
+                   offsetof(CPUX86State, regs[r]));
+    }
 }
 
 /* One bounded pass of monotonic countdown branches. When the last
@@ -71,13 +169,16 @@ static void tcg_out_countdown_run(TCGContext *s, TranslationBlock *tb,
     bool repeat = run->next == tb->pc;
     bool dec = counter->op == SC_DEC;
     bool keep = dec && run->carry.op == SC_INVALID;
-    TCGReg sum = TCG_REG_R8, scaled = TCG_REG_R9;
+    TCGReg sum = TCG_REG_R8;
     TCGLabel *normal = gen_new_label(s);
     TCGReg count = TCG_REG_RAX, passes = TCG_REG_RCX, tmp = TCG_REG_RDX;
 
-    /* Each update uses at most MOVABS, two IMULs, two ADDs and
-     * a store. Include the entry guard and both flag calculations. */
-    QEMU_BUILD_BUG_ON(40 * CPU_NB_REGS + 352 > TCG_HIGHWATER);
+    /* With byte displacements, each ordinary update fits in 36 bytes:
+     * MOVABS, IMUL from memory, ADD, IMUL, ADD from memory and a store.
+     * Reserve the rest for the guards, pass loop, sum, one doubled
+     * register, flags and exit. The counter has its own store. */
+    QEMU_BUILD_BUG_ON(offsetof(CPUX86State, regs[CPU_NB_REGS - 1]) > INT8_MAX);
+    QEMU_BUILD_BUG_ON(36 * (CPU_NB_REGS - 1) + 448 > TCG_HIGHWATER);
     tb->x86_loop_size = MAX(loop->extent, tb->size);
     tcg_out_loop_guard(s, tb, NULL, keep ? X86_LOOP_KEEP_CARRY : 0,
                        -1, false, normal);
@@ -85,6 +186,21 @@ static void tcg_out_countdown_run(TCGContext *s, TranslationBlock *tb,
                offsetof(CPUX86State, regs[counter->dst]));
     tgen_arithi(s, ARITH_CMP | w, count, run->steps, 0);
     tcg_out_jxx(s, JCC_JB, normal, 0);
+    if (run->regs.check_range) {
+        /* A wide read must see the actual dword progression, even before
+         * its first write. At most one unit step per latch bounds every
+         * intermediate value by the initial value plus or minus count.
+         * Fall back if count or either endpoint is outside a dword. */
+        tcg_out_ld(s, TCG_TYPE_I64, tmp, TCG_AREG0,
+                   offsetof(CPUX86State, regs[run->regs.progression]));
+        tcg_out_mov(s, TCG_TYPE_I64, sum, tmp);
+        tgen_arithr(s, ARITH_ADD | P_REXW, sum, count);
+        tgen_arithr(s, ARITH_SUB | P_REXW, tmp, count);
+        tgen_arithr(s, ARITH_OR | P_REXW, sum, tmp);
+        tgen_arithr(s, ARITH_OR | P_REXW, sum, count);
+        tcg_out_shifti(s, SHIFT_SHR | P_REXW, sum, 32);
+        tcg_out_jxx(s, JCC_JNE, normal, 0);
+    }
     if (repeat) {
         /* Bound the interval between stop checks by the same guest
          * instruction limit as an ordinary translation block. */
@@ -123,35 +239,22 @@ static void tcg_out_countdown_run(TCGContext *s, TranslationBlock *tb,
         tgen_arithi(s, ARITH_SUB | w, count, run->steps, 0);
     }
 
-    if (run->uses_counter) {
+    if (run->regs.progression >= 0) {
         tcg_out_countdown_sum(s, run, count, passes, sum, tmp, repeat);
     }
-    for (unsigned r = 0; r < CPU_NB_REGS; ++r) {
-        if (run->written & (1u << r)) {
-            int wide = run->wide & (1u << r) ? P_REXW : 0;
-            tcg_out_movi(s, wide ? TCG_TYPE_I64 : TCG_TYPE_I32, tmp,
-                         run->delta[r]);
-            if (repeat) {
-                tcg_out_modrm(s, OPC_IMUL_GvEv | wide, tmp, passes);
-            }
-            if (run->factor[r]) {
-                tcg_out_modrm(s, OPC_IMUL_GvEvIz | wide, scaled, sum);
-                tcg_out32(s, run->factor[r]);
-                tgen_arithr(s, ARITH_ADD | wide, tmp, scaled);
-            }
-            tcg_out_modrm_offset(s, OPC_ARITH_GvEv | wide, tmp, TCG_AREG0,
-                                 offsetof(CPUX86State, regs[r]));
-            tcg_out_st(s, TCG_TYPE_I64, tmp, TCG_AREG0,
-                       offsetof(CPUX86State, regs[r]));
-        }
-    }
+    tcg_out_countdown_updates(s, run, passes, sum, tmp, repeat);
     tcg_out_st(s, TCG_TYPE_I64, count, TCG_AREG0,
                offsetof(CPUX86State, regs[counter->dst]));
+    if (run->regs.doubled >= 0) {
+        tcg_out_countdown_double(s, run, repeat);
+    }
     if (keep) {
         tcg_out_ld(s, TCG_TYPE_I32, tmp, TCG_AREG0,
                    offsetof(X86CPU, loop_carry) - offsetof(X86CPU, env));
     } else if (dec) {
-        tcg_out_countdown_carry(s, run, count);
+        if (run->carry.dst != run->regs.doubled) {
+            tcg_out_countdown_carry(s, run, count);
+        }
     } else {
         tcg_out_movi(s, TCG_TYPE_I32, tmp, 1);
     }

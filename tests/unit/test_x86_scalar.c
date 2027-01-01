@@ -9,6 +9,7 @@
 /* Modified by NeverD contributors, 2026-12-31: mixed GPR batches. */
 /* Modified by NeverD contributors, 2026-12-31: shift dependencies in loops. */
 /* Modified by NeverD contributors, 2026-12-31: live register views. */
+/* Modified by NeverD contributors, 2026-12-31: countdown operands. */
 #include "test_x86_lanes.h"
 
 enum { Code = 0x1000, Page = 0x1000, Data = 0x4000, RegisterCount = 16 };
@@ -5857,6 +5858,185 @@ static void test_countdown_sums(void)
     OK(uc_close(uc));
 }
 
+/* EAX uses the low half of the same addend that RDX subtracts. INC
+ * changes the difference but preserves the borrow consumed by DEC. */
+static void test_countdown_invariant(void)
+{
+    const uint8_t code[] = {0x01, 0xd8, 0x48, 0x29, 0xda, 0x48,
+                            0xff, 0xc2, 0xff, 0xc9, 0x75, 0xf4};
+    const uint64_t trips[] = {1, 2, 127, 128, 129, 513, 32769};
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    for (unsigned i = 0; i < sizeof(trips) / sizeof(trips[0]); ++i) {
+        uint64_t n = trips[i], a = UINT64_MAX - i;
+        uint64_t b = UINT64_C(0x8000000000000003) + i;
+        uint64_t d = n * (b - 1) + (i % 3 == 2 ? 1 - b : i % 3);
+        uint64_t c = n | (UINT64_C(1) << 32);
+        unsigned borrow = 0;
+
+        OK(uc_reg_write(uc, UC_X86_REG_RAX, &a));
+        OK(uc_reg_write(uc, UC_X86_REG_RBX, &b));
+        OK(uc_reg_write(uc, UC_X86_REG_RCX, &c));
+        OK(uc_reg_write(uc, UC_X86_REG_RDX, &d));
+        for (uint64_t j = 0; j < n; ++j) {
+            a = (uint32_t)(a + b);
+            borrow = d < b;
+            d = d - b + 1;
+        }
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RAX, true) == a);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RBX, true) == b);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RCX, true) == 0);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RDX, true) == d);
+        TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) ==
+                   (0x44 | borrow));
+    }
+    OK(uc_close(uc));
+}
+
+/* Exercise shared, separate and changing addends. In the three-branch
+ * loop the last step changes EBX by another register. The first two
+ * steps can still run together without incorporating the third. */
+static void test_countdown_sources(void)
+{
+    const uint8_t changed[] = {1, 0xd8, 0xff, 0xc3, 0xff, 0xc9, 0x75, 0xf8};
+    const uint8_t before[] = {0xff, 0xc3, 1, 0xd8, 0xff, 0xc9, 0x75, 0xf8};
+    const uint8_t counter[] = {1, 0xc8, 1, 0xf2, 0xff, 0xc9, 0x75, 0xf8};
+    const uint8_t second[] = {1, 0xd8, 1, 0xf2, 0xff, 0xc9, 0x75, 0xf8};
+    const uint8_t later[] = {1,    0xd8, 0xff, 0xc9, 0x75, 2,    0xeb, 8,
+                             0xff, 0xc3, 0xff, 0xc9, 0x75, 0xf2, 0xeb, 0};
+    const uint8_t same[] = {1, 0xd8, 0xff, 0xc9, 0x75, 2,    0xeb, 8,
+                            1, 0xda, 0xff, 0xc9, 0x75, 0xf2, 0xeb, 0};
+    const uint8_t conflict[] = {1, 0xd8, 1, 0xf0, 0xff, 0xc9, 0x75, 0xf8};
+    const uint8_t dependent[] = {1, 0xdb, 1, 0xd8, 0xff, 0xc9, 0x75, 0xf8};
+    const uint8_t increment[] = {1, 0xdb, 0xff, 0xc3, 0xff, 0xc9, 0x75, 0xf8};
+    const uint8_t three[] = {1,    0xd8, 0xff, 0xc9, 0x75, 2,   0xeb, 14,
+                             0xff, 0xc3, 0xff, 0xc9, 0x75, 2,   0xeb, 6,
+                             1,    0xf3, 0xff, 0xc9, 0x75, 0xea};
+    const struct {
+        const uint8_t *code;
+        size_t size;
+        uint32_t a, b, d;
+    } cases[] = {{changed, sizeof(changed), 18 * 5 + 17 * 9, 23, 0},
+                 {before, sizeof(before), 18 * 5 + 19 * 9, 23, 0},
+                 {counter, sizeof(counter), 19 * 9, 5, 18 * 13},
+                 {second, sizeof(second), 18 * 5, 5, 18 * 13},
+                 {later, sizeof(later), 9 * 5 + 8 * 9 / 2, 14, 0},
+                 {same, sizeof(same), 9 * 5, 5, 9 * 5},
+                 {conflict, sizeof(conflict), 18 * (5 + 13), 5, 0},
+                 {dependent, sizeof(dependent), (5 << 19) - 10, 5 << 18, 0},
+                 {increment, sizeof(increment), 0, (6 << 18) - 1, 0},
+                 {three, sizeof(three), 6 * 5 + 15 * 14, 5 + 6 * 14, 0}};
+
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        uc_engine *uc;
+        uint32_t b = 5, c = 18, si = 13;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, cases[i].code, cases[i].size));
+        OK(uc_reg_write(uc, UC_X86_REG_EBX, &b));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &c));
+        OK(uc_reg_write(uc, UC_X86_REG_ESI, &si));
+        OK(uc_emu_start(uc, Code, Code + cases[i].size, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == cases[i].a);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EBX, false) == cases[i].b);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == 0);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) == cases[i].d);
+        OK(uc_close(uc));
+    }
+}
+
+/* ADD RAX,RBX sees the full source. INC or DEC EBX then clears its
+ * high half without changing the carry, even at a wrap. */
+static void test_countdown_range(void)
+{
+    uint8_t code[] = {0x48, 1, 0xd8, 0xff, 0xc3, 0x48, 0xff, 0xc9, 0x75, 0xf6};
+    const uint64_t starts[] = {0,
+                               1,
+                               257,
+                               0x80000000,
+                               UINT32_MAX - 256,
+                               UINT32_MAX,
+                               UINT64_C(0x100000003),
+                               UINT64_MAX};
+    for (unsigned dec = 0; dec < 2; ++dec) {
+        uc_engine *uc;
+
+        code[4] = dec ? 0xcb : 0xc3;
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        for (unsigned i = 0; i < sizeof(starts) / sizeof(starts[0]); ++i) {
+            uint64_t n = 257, b = starts[i];
+            /* For the in-range source, arrange the final carry test
+             * to distinguish the source before and after its update. */
+            uint64_t sum = (n - 1) * (n - 2) / 2;
+            uint64_t a = -(n - 1) * b + (dec ? sum - 1 : -sum);
+            unsigned carry = 0;
+
+            OK(uc_reg_write(uc, UC_X86_REG_RAX, &a));
+            OK(uc_reg_write(uc, UC_X86_REG_RBX, &b));
+            OK(uc_reg_write(uc, UC_X86_REG_RCX, &n));
+            for (uint64_t k = 0; k < n; ++k) {
+                a += b;
+                carry = a < b;
+                b = (uint32_t)(dec ? b - 1 : b + 1);
+            }
+            OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+            TEST_CHECK(read_reg(uc, UC_X86_REG_RAX, true) == a);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_RBX, true) == b);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_RCX, true) == 0);
+            TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) ==
+                       (0x44 | carry));
+        }
+        OK(uc_close(uc));
+    }
+}
+
+/* ADD to self once or twice per pass. At exactly the register width
+ * the result is zero but the last carry still contains bit zero. */
+static void test_countdown_doubling(void)
+{
+    /* A backwards jump gives the translated loop the original input
+     * before any doubling has cleared bit zero. */
+    const uint8_t enter[] = {0xeb, 0xbe};
+    const uint8_t once[] = {1, 0xc0, 0xff, 0xc9, 0x75, 0xfa};
+    const uint8_t twice[] = {0x48, 1,    0xc0, 0x48, 0xff, 0xc9,
+                             0x75, 2,    0xeb, 8,    0x48, 1,
+                             0xc0, 0x48, 0xff, 0xc9, 0x75, 0xee};
+    const uint32_t trips[] = {1, 2, 3, 31, 32, 33, 63, 64, 65, 512};
+    for (unsigned w = 0; w < 2; ++w) {
+        uc_engine *uc;
+        size_t size = w ? sizeof(twice) : sizeof(once);
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, w ? twice : once, size));
+        OK(uc_mem_write(uc, Code + 64, enter, sizeof(enter)));
+        for (unsigned i = 0; i < sizeof(trips) / sizeof(trips[0]); ++i) {
+            uint64_t a = UINT64_C(0x8000000580000005), n = trips[i];
+            unsigned carry = 0;
+
+            OK(uc_reg_write(uc, UC_X86_REG_RAX, &a));
+            OK(uc_reg_write(uc, UC_X86_REG_RCX, &n));
+            for (unsigned k = 0; k < n; ++k) {
+                carry = (a >> (w ? 63 : 31)) & 1;
+                a = w ? a + a : (uint32_t)(a + a);
+            }
+            OK(uc_emu_start(uc, Code + 64, Code + size, 0, 0));
+            TEST_CHECK(read_reg(uc, UC_X86_REG_RAX, true) == a);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_RCX, true) == 0);
+            TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) ==
+                       (0x44 | carry));
+        }
+        OK(uc_close(uc));
+    }
+}
+
 static void test_forward_countdown_fault(void)
 {
     const uint8_t code[] = {
@@ -7047,6 +7227,10 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"dispatch_slot_pages", test_dispatch_slot_pages},
              {"forward_countdown", test_forward_countdown},
              {"forward_countdown_fault", test_forward_countdown_fault},
+             {"countdown_invariant", test_countdown_invariant},
+             {"countdown_sources", test_countdown_sources},
+             {"countdown_range", test_countdown_range},
+             {"countdown_doubling", test_countdown_doubling},
              {"countdown_sums", test_countdown_sums},
              {"indirect_register_loop", test_indirect_register_loop},
              {"indirect_unlinked", test_indirect_unlinked},
