@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2027-01-01: check an uncounted return
+ * to the stop address before and after linking. */
 /* Modified by NeverD contributors, 2026-12-30:
  * encode branch and arithmetic operands and reserve the call displacement. */
 /* Calls, returns and jumps that lead from one page to another, and what can
@@ -470,6 +472,24 @@ static void change_and_run(Loop *l, int change)
     }
 }
 
+/* With neither hooks nor an instruction count, the first RET asks for a
+ * link. It must reach the stop address even before a link can be installed. */
+static void test_return_to_until(void)
+{
+    for (int wide = 0; wide < 2; wide++) {
+        Loop l;
+
+        open_loop(&l, wide, 0, 0);
+        OK(run(&l, 1, Second, UC_SECOND_SCALE, 0));
+        check(&l, Second, in_calls(1, 3), 0, 0);
+        OK(run(&l, 1, l.end, 0, 0));
+        check(&l, l.end, in_calls(1, 3), behind_calls(1, 1), 0);
+        OK(run(&l, 1, Second, UC_SECOND_SCALE, 0));
+        check(&l, Second, in_calls(1, 3), 0, 0);
+        OK(uc_close(l.uc));
+    }
+}
+
 /* Where a run ended, the next one goes on: what led to the end the first time
  * must lead on then. */
 static void test_ends_first(void)
@@ -758,6 +778,7 @@ static void test_random_functions(void)
 }
 
 TEST_LIST = {{"test_changes_between_runs", test_changes_between_runs},
+             {"test_return_to_until", test_return_to_until},
              {"test_ends_first", test_ends_first},
              {"test_random_functions", test_random_functions},
              {NULL, NULL}};

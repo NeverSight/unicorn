@@ -17,6 +17,8 @@
  * without a stack frame; EIP of an x86 block.
  * Modified by NeverD contributors, 2026-12-29: request links for indirect
  * branches on x86.
+ * Modified by NeverD contributors, 2027-01-01: keep generic indirect exits
+ * read-only while running generated code.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -221,15 +223,19 @@ QEMU_ALIGNED(64) void *HELPER(lookup_tb_ptr)(CPUArchState *env)
 
 #ifdef TARGET_I386
 /* The branch at the end of the block SOURCE goes elsewhere than last time.
- * As long as it has no link it leaves by exit zero, which asks for one, and
- * which can store the PC once more from the word that names the target. */
+ * As long as it has no link it leaves by exit zero, which asks for one. */
 QEMU_ALIGNED(64) void *HELPER(x86_lookup_or_link)(CPUArchState *env,
                                                   void *source)
 {
     TranslationBlock *tb = source;
 
     if (unlikely(!tb->jmp_dest[0])) {
+#if TCG_TARGET_HAS_x86_br_same
+        /* The x86-64 register prefix shares a reset path that reloads EIP
+         * from this word. Other backends already have EIP and must leave the
+         * TB in executable memory alone until tb_add_jump installs a link. */
         tb->x86_linked_pc = env->eip;
+#endif
         return (char *)tb->tc.ptr + tb->jmp_reset_offset[0];
     }
     return lookup_next_block(env);
