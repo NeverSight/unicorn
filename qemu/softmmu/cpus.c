@@ -314,7 +314,15 @@ QEMU_NOINLINE bool x86_observed_memory_step(uc_engine *uc,
                                             uint64_t pc, uint64_t until)
 {
     if (!sigsetjmp(uc->jmp_bufs[0], 0)) {
+#if defined(_WIN64) && defined(_MSC_VER)
+        /* MSVC sees the Win64 setjmp wrapper as an ordinary call. Keep
+         * this frame live across a callback or fault: a tail jump would
+         * discard the frame that longjmp must return to. */
+        volatile bool done = x86_take_observed_step(uc, step, pc, until);
+        return done;
+#else
         return x86_take_observed_step(uc, step, pc, until);
+#endif
     }
     uc->interpreting = false;
     return false;

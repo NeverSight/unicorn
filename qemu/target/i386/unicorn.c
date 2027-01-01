@@ -447,12 +447,14 @@ static inline const X86GprView *gpr_view(int mode, unsigned regid)
  * byte order determines where the smaller GPR views start. */
 #ifdef TARGET_X86_64
 QEMU_BUILD_BUG_ON(sizeof(((CPUX86State *)0)->regs[0]) != sizeof(uint64_t));
-QEMU_BUILD_BUG_ON(offsetof(CPUX86State, regs[15]) + sizeof(uint64_t) - 1 >
+QEMU_BUILD_BUG_ON(X86_STATE_ARRAY_OFFSET(regs, 15) + sizeof(uint64_t) - 1 >
                   UINT16_MAX);
-QEMU_BUILD_BUG_ON(offsetof(CPUX86State, xmm_regs[15]) > UINT16_MAX);
-QEMU_BUILD_BUG_ON(offsetof(CPUX86State, segs[R_GS].base) > UINT16_MAX);
+QEMU_BUILD_BUG_ON(X86_STATE_ARRAY_OFFSET(xmm_regs, 15) > UINT16_MAX);
+QEMU_BUILD_BUG_ON(X86_STATE_ARRAY_OFFSET(segs, R_GS) +
+                  offsetof(SegmentCache, base) > UINT16_MAX);
 QEMU_BUILD_BUG_ON(offsetof(CPUX86State, eip) > UINT16_MAX);
-QEMU_BUILD_BUG_ON(offsetof(CPUX86State, fpregs[7].d.low) > UINT16_MAX);
+QEMU_BUILD_BUG_ON(X86_STATE_ARRAY_OFFSET(fpregs, 7) +
+                  offsetof(FPReg, d.low) > UINT16_MAX);
 QEMU_BUILD_BUG_ON(offsetof(CPUX86State, fpdp) > UINT16_MAX);
 #ifdef HOST_WORDS_BIGENDIAN
 #define GPR_PART(width, high) ((width) < 4 ? 8 - (width) - (high) : 0)

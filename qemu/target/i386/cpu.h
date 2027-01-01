@@ -2613,6 +2613,11 @@ typedef struct CPUX86State {
     } simd_undo;
 } CPUX86State;
 
+/* MSVC C rejects an indexed offsetof in a compile-time array bound. */
+#define X86_STATE_ARRAY_OFFSET(field, index)                                  \
+    (offsetof(CPUX86State, field) +                                          \
+     (index) * sizeof(((CPUX86State *)0)->field[0]))
+
 /* What is known of a host loop from the last time that it was entered. A block
  * that is such a loop begins with a record of its own. */
 #define X86_LOOP_RECORDS 64
