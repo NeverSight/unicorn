@@ -7,6 +7,7 @@
 /* Modified by NeverD contributors, 2026-12-31: countdown operands. */
 /* Modified by NeverD contributors, 2026-12-31: loop and short block entry. */
 /* Modified by NeverD contributors, 2026-12-31: independent register clears. */
+/* Modified by NeverD contributors, 2026-12-31: increasing loop counters. */
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "exec/exec-all.h"
@@ -3671,7 +3672,8 @@ static bool scalar_countdown_regs(X86CountdownRegs *regs,
             return false;
         }
         mask = 1u << op->dst;
-        if (op->dst == counter->dst ||
+        /* Only a CMP latch includes the counter update itself. */
+        if ((op != counter && op->dst == counter->dst) ||
             ((regs->written & mask) && !!(regs->wide & mask) != op->wide)) {
             return false;
         }
@@ -3735,7 +3737,7 @@ static bool scalar_countdown_regs(X86CountdownRegs *regs,
         return false;
     }
     if (regs->wide_inputs & changing) {
-        if (regs->progression == counter->dst) {
+        if (regs->progression == counter->dst && !(regs->written & changing)) {
             return counter->wide;
         }
         if (!(regs->wide & changing)) {
@@ -3750,24 +3752,12 @@ static bool scalar_countdown_regs(X86CountdownRegs *regs,
     return true;
 }
 
-/* All latches must test the same counter. The caller checks that the
- * live counter covers a whole pass before applying the combined updates. */
-static bool scalar_countdown_step(X86CountdownRun *run,
-                                  const X86ScalarInsn *ops, unsigned n)
+static void scalar_accumulate(X86CountdownRun *run,
+                              const X86ScalarInsn *ops, unsigned n)
 {
     const X86ScalarInsn *counter = &run->counter;
-    const X86ScalarInsn *latch = &ops[n - 2];
-    X86CountdownRegs regs = run->regs;
 
-    if (ops[n - 1].op != SC_JCC || ops[n - 1].condition != X86_CONDITION_NE ||
-        latch->op != counter->op || latch->dst != counter->dst ||
-        latch->wide != counter->wide ||
-        (latch->op == SC_SUB && (!latch->immediate || latch->value != 1)) ||
-        !scalar_countdown_regs(&regs, ops, n - 2, counter)) {
-        return false;
-    }
-    run->regs = regs;
-    for (unsigned i = 0; i < n - 2; ++i) {
+    for (unsigned i = 0; i < n; ++i) {
         const X86ScalarInsn *op = &ops[i];
         target_ulong change =
             op->op == SC_INC || op->op == SC_DEC ? 1 : op->value;
@@ -3797,6 +3787,52 @@ static bool scalar_countdown_step(X86CountdownRun *run,
         }
         run->delta[op->dst] += change;
     }
+}
+
+static void scalar_begin_sum(X86CountdownRun *run,
+                             const X86ScalarInsn *counter)
+{
+    *run = (X86CountdownRun){ .counter = *counter,
+                              .regs = { .doubled = -1 } };
+    memset(run->regs.source, -1, sizeof(run->regs.source));
+}
+
+/* The normalized increment is the last update before a CMP. Include
+ * it in the sum, so a read of the counter sees its value at entry to
+ * each iteration. The comparison supersedes every arithmetic flag. */
+static void scalar_plan_countup(X86ScalarLoop *loop)
+{
+    unsigned n = loop->body + 1;
+    const X86ScalarInsn *counter = &loop->ops[loop->body];
+    X86CountdownRun *run = &loop->run;
+
+    scalar_begin_sum(run, counter);
+    if (!scalar_countdown_regs(&run->regs, loop->ops, n, counter)) {
+        return;
+    }
+    scalar_accumulate(run, loop->ops, n);
+    run->steps = 1;
+    run->insns = loop->icount;
+}
+
+/* All latches must test the same counter. The caller checks that the
+ * live counter covers a whole pass before applying the combined updates. */
+static bool scalar_countdown_step(X86CountdownRun *run,
+                                  const X86ScalarInsn *ops, unsigned n)
+{
+    const X86ScalarInsn *counter = &run->counter;
+    const X86ScalarInsn *latch = &ops[n - 2];
+    X86CountdownRegs regs = run->regs;
+
+    if (ops[n - 1].op != SC_JCC || ops[n - 1].condition != X86_CONDITION_NE ||
+        latch->op != counter->op || latch->dst != counter->dst ||
+        latch->wide != counter->wide ||
+        (latch->op == SC_SUB && (!latch->immediate || latch->value != 1)) ||
+        !scalar_countdown_regs(&regs, ops, n - 2, counter)) {
+        return false;
+    }
+    run->regs = regs;
+    scalar_accumulate(run, ops, n - 2);
     ++run->steps;
     run->insns += n;
     return true;
@@ -3817,9 +3853,7 @@ static bool scalar_countdown_run(X86ScalarLoop *loop, unsigned n,
     if (pc > limit - available) {
         return false;
     }
-    *run = (X86CountdownRun){ .counter = ops[n - 2],
-                              .regs = { .doubled = -1 } };
-    memset(run->regs.source, -1, sizeof(run->regs.source));
+    scalar_begin_sum(run, &ops[n - 2]);
     while (n >= 2 && n <= TCG_MAX_INSNS - run->insns &&
            scalar_countdown_step(run, ops, n)) {
         target_ulong disp = ops[n - 1].value;
@@ -3999,6 +4033,7 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     loop->extent = offset;
     loop->before = 0;
     loop->run.steps = 0;
+    loop->limit = NULL;
     loop->bias = NULL;
     loop->select = 0;
     loop->joins = 0;
@@ -4043,7 +4078,6 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
      * also executes the CALL and RET omitted from the operation array. */
     loop->icount = n + (call ? 2 : 0) - flagless;
     loop->body = n - 2;
-    loop->limit = NULL;
     loop->condition = branch->condition;
     loop->reversed = false;
     loop->stride_shift = 0;
@@ -4314,6 +4348,11 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
                       loop->ops[loop->flags_from].op != SC_DEC))) {
         loop->carry = -1;
         loop->access &= ~X86_LOOP_KEEP_CARRY;
+    }
+    if (loop->limit && !loop->bias && !loop->before && !loop->access &&
+        !loop->joins && !loop->select && !call && !flagless &&
+        !(tb_cflags(tb) & CF_UC_COUNT) && !cpu->uc->active_hook_entries) {
+        scalar_plan_countup(loop);
     }
     return true;
 }
