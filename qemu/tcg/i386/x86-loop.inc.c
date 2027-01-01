@@ -510,6 +510,12 @@ static void tcg_out_loop_account(TCGContext *s, const X86ScalarInsn *latch,
                offsetof(uc_engine, emu_counter));
 }
 
+/* Both emitters budget for byte displacements to every GPR. MSVC C
+ * does not fold an array subscript inside offsetof in a build check. */
+QEMU_BUILD_BUG_ON(offsetof(CPUX86State, regs) +
+                  (CPU_NB_REGS - 1) * sizeof(((CPUX86State *)0)->regs[0]) >
+                  INT8_MAX);
+
 #include "x86-link.inc.c"
 #include "x86-countdown.inc.c"
 
