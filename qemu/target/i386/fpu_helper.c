@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2027-01-01: physical x87 tags. */
 /*
  *  x86 FPU, MMX/3DNow!/SSE/SSE2/SSE3/SSSE3/SSE4/PNI helpers
  *
@@ -2461,30 +2462,8 @@ static uint32_t x87_linear_pointer(CPUX86State *env, uint16_t selector,
 static void x87_environment_fields(CPUX86State *env, int data32,
                                    uint32_t field[7])
 {
-    int fpus, fptag, exp, i;
-    uint64_t mant;
-    CPU_LDoubleU tmp;
-
-    fpus = (env->fpus & ~0x3800) | (env->fpstt & 0x7) << 11;
-    fptag = 0;
-    for (i = 7; i >= 0; i--) {
-        fptag <<= 2;
-        if (env->fptags[i]) {
-            fptag |= 3;
-        } else {
-            tmp.d = env->fpregs[i].d;
-            exp = EXPD(tmp);
-            mant = MANTD(tmp);
-            if (exp == 0 && mant == 0) {
-                /* zero */
-                fptag |= 1;
-            } else if (exp == 0 || exp == MAXEXPD
-                       || (mant & (1ULL << 63)) == 0) {
-                /* NaNs, infinity, denormal */
-                fptag |= 2;
-            }
-        }
-    }
+    int fpus = (env->fpus & ~0x3800) | (env->fpstt & 0x7) << 11;
+    uint16_t fptag = x86_fpu_tag_word(env);
 
     if (x87_real_mode_image(env)) {
         /* Real-address and virtual-8086 mode: the pointers are linear
@@ -2719,14 +2698,9 @@ static void read_x87_environment(CPUX86State *env, const X86Operand *at,
 static void load_x87_environment(CPUX86State *env, int data32,
                                  const X87Environment *image)
 {
-    int i, fptag = image->field[2];
-
     cpu_set_fpuc(env, image->field[0] & 0xffff);
     cpu_set_fpus(env, image->field[1] & 0xffff);
-    for (i = 0; i < 8; i++) {
-        env->fptags[i] = ((fptag & 3) == 3);
-        fptag >>= 2;
-    }
+    x86_set_fpu_tag_word(env, image->field[2]);
     if (x87_real_mode_image(env)) {
         /* Linear pointers, kept as offsets from selectors of 0, and the
          * opcode in both sizes. */

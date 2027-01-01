@@ -1,4 +1,5 @@
 /* Unicorn Emulator Engine */
+/* Modified by NeverD contributors, 2027-01-01: x87 tag words. */
 /* Modified by NeverD contributors, 2026-12-31: live x86 registers. */
 /* Modified by NeverD contributors, 2026-12-31: mixed-width GPR batches. */
 /* Modified by NeverD contributors, 2026-12-31: long-mode GPR batches
@@ -554,36 +555,10 @@ x86_read_state(CPUX86State *env, int mode, unsigned regid,
         CHECK_REG_TYPE(uint16_t);
         stw_he_p(value, env->fpuc);
         return ret;
-    case UC_X86_REG_FPTAG: {
+    case UC_X86_REG_FPTAG:
         CHECK_REG_TYPE(uint16_t);
-#define EXPD(fp) (fp.l.upper & 0x7fff)
-#define MANTD(fp) (fp.l.lower)
-#define MAXEXPD 0x7fff
-        int fptag, exp, i;
-        uint64_t mant;
-        CPU_LDoubleU tmp;
-        fptag = 0;
-        for (i = 7; i >= 0; i--) {
-            fptag <<= 2;
-            if (env->fptags[i]) {
-                fptag |= 3;
-            } else {
-                tmp.d = env->fpregs[i].d;
-                exp = EXPD(tmp);
-                mant = MANTD(tmp);
-                if (exp == 0 && mant == 0) {
-                    /* zero */
-                    fptag |= 1;
-                } else if (exp == 0 || exp == MAXEXPD ||
-                           (mant & (UINT64_C(1) << 63)) == 0) {
-                    /* NaNs, infinity, denormal */
-                    fptag |= 2;
-                }
-            }
-        }
-        stw_he_p(value, fptag);
+        stw_he_p(value, x86_fpu_tag_word(env));
         return ret;
-    }
     case UC_X86_REG_FIP:
         CHECK_REG_TYPE(uint64_t);
         stq_he_p(value, env->fpip);
@@ -1044,6 +1019,10 @@ x86_read_value(CPUX86State *env, int mode, unsigned regid, void *value,
     }
 
 other_registers:
+    if (regid - UC_X86_REG_FP0 <= UC_X86_REG_FP7 - UC_X86_REG_FP0) {
+        return x86_transfer_fp(env, regid, value, NULL, size, false);
+    }
+
     switch (regid) {
     case UC_X86_REG_FLAGS:
         CHECK_REG_TYPE(uint16_t);
@@ -1062,6 +1041,8 @@ other_registers:
         }
         break;
 #endif
+    case UC_X86_REG_FPTAG:
+        return x86_read_state(env, mode, regid, value, size);
     default:
         break;
     }
@@ -1069,8 +1050,6 @@ other_registers:
     if (direct_checked &&
         regid - UC_X86_REG_ST0 <= UC_X86_REG_ST7 - UC_X86_REG_ST0) {
         regid = UC_X86_REG_FP0 + FPST_INDEX(regid - UC_X86_REG_ST0);
-    }
-    if (regid - UC_X86_REG_FP0 <= UC_X86_REG_FP7 - UC_X86_REG_FP0) {
         return x86_transfer_fp(env, regid, value, NULL, size, false);
     }
 
@@ -1233,17 +1212,10 @@ x86_write_state(CPUX86State *env, int mode, unsigned regid,
         CHECK_REG_TYPE(uint16_t);
         cpu_set_fpuc(env, lduw_he_p(value));
         return ret;
-    case UC_X86_REG_FPTAG: {
+    case UC_X86_REG_FPTAG:
         CHECK_REG_TYPE(uint16_t);
-        int i;
-        uint16_t fptag = lduw_he_p(value);
-        for (i = 0; i < 8; i++) {
-            env->fptags[i] = ((fptag & 3) == 3);
-            fptag >>= 2;
-        }
-
+        x86_set_fpu_tag_word(env, lduw_he_p(value));
         return ret;
-    }
     case UC_X86_REG_FIP:
         CHECK_REG_TYPE(uint64_t);
         env->fpip = ldq_he_p(value);
@@ -1737,6 +1709,10 @@ x86_write_value(CPUX86State *env, int mode, unsigned regid, const void *value,
         return ret;
     }
 
+    if (regid - UC_X86_REG_FP0 <= UC_X86_REG_FP7 - UC_X86_REG_FP0) {
+        return x86_transfer_fp(env, regid, NULL, value, size, true);
+    }
+
     switch (regid) {
     case UC_X86_REG_FLAGS:
         CHECK_REG_TYPE(uint16_t);
@@ -1764,6 +1740,8 @@ x86_write_value(CPUX86State *env, int mode, unsigned regid, const void *value,
         }
         break;
 #endif
+    case UC_X86_REG_FPTAG:
+        return x86_write_state(env, mode, regid, value, size);
     default:
         break;
     }
@@ -1771,8 +1749,6 @@ x86_write_value(CPUX86State *env, int mode, unsigned regid, const void *value,
     if (direct_checked &&
         regid - UC_X86_REG_ST0 <= UC_X86_REG_ST7 - UC_X86_REG_ST0) {
         regid = UC_X86_REG_FP0 + FPST_INDEX(regid - UC_X86_REG_ST0);
-    }
-    if (regid - UC_X86_REG_FP0 <= UC_X86_REG_FP7 - UC_X86_REG_FP0) {
         return x86_transfer_fp(env, regid, NULL, value, size, true);
     }
 
