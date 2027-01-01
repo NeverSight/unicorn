@@ -15,3 +15,19 @@ Generally, it is ideal to add new tests whenever a PR is made. `unit/` should be
 values and left shifts with discarded or aliased GPR results in both byte orders.
 Status.MX is enabled before comparing manual-derived DSPControl effects.
 Separate disabled-DSP cases must still fault when the destination is `$zero`.
+
+## x86 returns on Apple Silicon
+
+Use a native arm64 Release build with the x86 guest and unit tests enabled.
+Run the first check without instruction counting or a tracing hook: both
+change how the guest reaches its first indirect exit. The test checks the
+return PC, stack and registers before and after linking the destination.
+
+```sh
+./build/test_x86_page_links test_return_to_until
+ctest --test-dir build -C Release --output-on-failure \
+  -R '^(test_x86(_page_links|_rings|_exit_reuse|_live_code_write)?|test_nested_run|test_run_end_blocks)$'
+```
+
+The wider checks also cover dropped blocks, stop locations and returning
+from a callback that ran or translated more guest code.

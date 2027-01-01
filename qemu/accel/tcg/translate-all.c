@@ -31,6 +31,8 @@
  *  is told of all accesses, and blocks whose accesses change their way;
  *  indirect branches that are linked; blocks with exits from the middle, their
  *  parts, and pages whose code the program changes; a jump into a loop.
+ *  Modified by NeverD contributors, 2027-01-01: preserve JIT permissions
+ *  while removing dropped blocks from their pages.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2933,7 +2935,14 @@ void tb_forget_dropped(struct uc_struct *uc, const TranslationBlock *running)
     TCGContext *s = uc->tcg_ctx;
     const void *mark = uc->nested_level > 1 ? uc->nested_code : NULL;
     TranslationBlock *tb = s->dropped, *next;
+    const bool locked = tb_exec_is_locked(uc);
 
+    if (!tb) {
+        return;
+    }
+    /* Both the page links and the deferred list links live in the TB.
+     * A store helper can get here while generated code is executing. */
+    tb_exec_unlock(uc);
     s->dropped = NULL;
     s->dropped_go = false;
     for (; tb; tb = next) {
@@ -2946,6 +2955,7 @@ void tb_forget_dropped(struct uc_struct *uc, const TranslationBlock *running)
             s->dropped = tb;
         }
     }
+    tb_exec_change(uc, locked);
 }
 #endif
 

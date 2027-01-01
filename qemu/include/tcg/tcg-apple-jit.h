@@ -17,7 +17,9 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 /* Modified by NeverD contributors, 2026-12-25: a callback returns through
- * uc_callback_returns. */
+ * uc_callback_returns.
+ * Modified by NeverD contributors, 2027-01-01: restore the tracked JIT
+ * mode with the thread mode after a callback. */
 
 /*
  * Credits to: https://siguza.github.io/APRR/
@@ -121,6 +123,7 @@ static inline void jit_write_protect(int enabled)
     x;                                              \
     uc_callback_returns(uc);                        \
     jit_write_protect(executable);                  \
+    uc->current_executable = executable;            \
 }                                                   \
 
 
@@ -131,6 +134,7 @@ static inline void jit_write_protect(int enabled)
     var = x;                                            \
     uc_callback_returns(uc);                            \
     jit_write_protect(executable);                      \
+    uc->current_executable = executable;                \
 }                                                       \
 
 
