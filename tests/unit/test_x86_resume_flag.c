@@ -1,6 +1,7 @@
 /* Original tests of the resume flag, NeverD contributors, 2026-12-25. Licensed
  * under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+/* Modified by NeverD contributors, 2027-01-01: register and guest values. */
+#include "test_guest_values.h"
 
 /* EFLAGS.RF holds for one instruction: it is clear behind it, however the run
  * goes on there. */
@@ -34,7 +35,7 @@ static unsigned stop_at;
 
 static void on_code(uc_engine *uc, uint64_t at, uint32_t size, void *user_data)
 {
-    uint64_t *flags = user_data;
+    uint32_t *flags = user_data;
 
     if (at == Code + stop_at) {
         OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, flags));
@@ -61,8 +62,10 @@ static void test_x86_resume_flag_ends(void)
         const struct program *p = &programs[i / (Ways * 2)];
         const unsigned way = i / 2 % Ways;
         const bool watched = i % 2;
-        const uint64_t data = Data, set = 0x202 | Resume;
-        uint64_t flags = 0, seen = 0, pc = 0;
+        const uint64_t data = Data;
+        const uint32_t set = 0x202 | Resume;
+        uint32_t flags = 0, seen = 0;
+        uint64_t pc = 0;
         uc_engine *uc;
         uc_hook hook;
 
@@ -72,6 +75,8 @@ static void test_x86_resume_flag_ends(void)
         OK(uc_mem_write(uc, Code, p->code, p->size));
         OK(uc_reg_write(uc, UC_X86_REG_RSI, &data));
         OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &set));
+        OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &flags));
+        TEST_CHECK(flags & Resume);
         if (watched) {
             OK(uc_hook_add(uc, &hook,
                            UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE |
@@ -144,9 +149,11 @@ static uc_engine *open_loader(unsigned kind, unsigned lead, uint32_t image)
     OK(uc_mem_write(uc, At + lead, loads[kind].code, loads[kind].size));
     OK(uc_mem_write(uc, Target, nops, sizeof(nops)));
     if (kind == RealIret) {
-        OK(uc_mem_write(uc, Stack, frame16, sizeof(frame16)));
+        guest_write_le_halfwords(uc, Stack, frame16,
+                                 sizeof(frame16) / sizeof(frame16[0]));
     } else {
-        OK(uc_mem_write(uc, Stack, frame, sizeof(frame)));
+        guest_write_le_words(uc, Stack, frame,
+                             sizeof(frame) / sizeof(frame[0]));
     }
     if (!real) {
         const uint64_t gdt[6] = {0,
@@ -159,7 +166,7 @@ static uc_engine *open_loader(unsigned kind, unsigned lead, uint32_t image)
         const uc_x86_mmr tr = {0x20, OldTask, 0x67, 0x8b00};
         const int segment[] = {UC_X86_REG_SS, UC_X86_REG_DS, UC_X86_REG_ES,
                                UC_X86_REG_FS, UC_X86_REG_GS};
-        const uint32_t code = 8, data = 0x10;
+        const uint16_t code = 8, data = 0x10;
         uint32_t task[26] = {0};
 
         task[8] = Target;
@@ -168,8 +175,10 @@ static uc_engine *open_loader(unsigned kind, unsigned lead, uint32_t image)
         for (unsigned i = 18; i < 24; i++) {
             task[i] = i == 19 ? code : data;
         }
-        OK(uc_mem_write(uc, Gdt, gdt, sizeof(gdt)));
-        OK(uc_mem_write(uc, NewTask, task, sizeof(task)));
+        for (size_t i = 0; i < sizeof(gdt) / sizeof(gdt[0]); i++) {
+            guest_write_le64(uc, Gdt + i * sizeof(gdt[0]), gdt[i]);
+        }
+        guest_write_le_words(uc, NewTask, task, sizeof(task) / sizeof(task[0]));
         OK(uc_reg_write(uc, UC_X86_REG_GDTR, &gdtr));
         OK(uc_reg_write(uc, UC_X86_REG_TR, &tr));
         OK(uc_reg_write(uc, UC_X86_REG_CS, &code));

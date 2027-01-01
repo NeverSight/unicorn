@@ -1,12 +1,13 @@
 /* Modified by NeverD contributors, 2026-12-19: callback flag and PC regressions. */
 /* Independently authored regressions for lazy flags at observed accesses. */
-#include "unicorn_test.h"
+/* Modified by NeverD contributors, 2027-01-01: register widths. */
+#include "test_word.h"
 
 enum { Code = 0x1000, Data = 0x4000, Page = 0x1000, StatusMask = 0x8c5 };
 
 struct Observation {
     uint64_t AccessPC;
-    uint64_t ExpectedFlags;
+    uint32_t ExpectedFlags;
     unsigned Accesses;
     bool ReplaceFlags;
 };
@@ -17,7 +18,7 @@ static void code_hook(uc_engine *uc, uint64_t address, uint32_t size,
     struct Observation *o = opaque;
     (void)size;
     if (address == o->AccessPC && o->ReplaceFlags) {
-        uint64_t flags = 0x202;
+        uint32_t flags = 0x202;
         OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
     }
 }
@@ -26,7 +27,7 @@ static void memory_hook(uc_engine *uc, uc_mem_type type, uint64_t address,
                         int size, int64_t value, void *opaque)
 {
     struct Observation *o = opaque;
-    uint64_t flags = 0;
+    uint32_t flags = 0;
     (void)type;
     (void)address;
     (void)size;
@@ -36,7 +37,7 @@ static void memory_hook(uc_engine *uc, uc_mem_type type, uint64_t address,
     TEST_CHECK((flags & StatusMask) == o->ExpectedFlags);
 }
 
-static uint64_t shift_flags(uint16_t input)
+static uint32_t shift_flags(uint16_t input)
 {
     const uint16_t result = (uint16_t)(input << 1);
     unsigned ones = 0;
@@ -45,6 +46,16 @@ static uint64_t shift_flags(uint16_t input)
     return ((input >> 15) & 1) | ((ones % 2 == 0) ? 4 : 0) |
            (result == 0 ? 0x40 : 0) | (result & 0x8000 ? 0x80 : 0) |
            (((input ^ result) & 0x8000) ? 0x800 : 0);
+}
+
+static uint64_t read_pc(uc_engine *uc, uc_mode mode)
+{
+    if (mode == UC_MODE_16) {
+        uint16_t ip = 0;
+        OK(uc_reg_read(uc, UC_X86_REG_IP, &ip));
+        return ip;
+    }
+    return read_word(uc, mode == UC_MODE_32 ? UC_X86_REG_EIP : UC_X86_REG_RIP);
 }
 
 static void run_matrix(unsigned fault, bool replace_flags)
@@ -85,13 +96,17 @@ static void run_matrix(unsigned fault, bool replace_flags)
                     if (fault != 1)
                         OK(uc_mem_map(uc, Data, Page,
                                       fault == 2 ? UC_PROT_EXEC : UC_PROT_ALL));
-                    uint64_t ax = inputs[i], di = Data, flags = 0x202, bx = 0;
+                    uint16_t ax = inputs[i], bx = 0;
+                    uint32_t flags = 0x202;
                     OK(uc_reg_write(uc, UC_X86_REG_AX, &ax));
-                    OK(uc_reg_write(uc,
-                                    m == 0   ? UC_X86_REG_DI
-                                    : m == 1 ? UC_X86_REG_EDI
-                                             : UC_X86_REG_RDI,
-                                    &di));
+                    if (modes[m] == UC_MODE_16) {
+                        const uint16_t di = Data;
+                        OK(uc_reg_write(uc, UC_X86_REG_DI, &di));
+                    } else {
+                        bool wide = modes[m] == UC_MODE_64;
+                        int reg = wide ? UC_X86_REG_RDI : UC_X86_REG_EDI;
+                        write_word(uc, reg, Data, wide);
+                    }
                     OK(uc_reg_write(uc, UC_X86_REG_BX, &bx));
                     OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
                     if (bounded)
@@ -119,13 +134,7 @@ static void run_matrix(unsigned fault, bool replace_flags)
                                    ((o.ExpectedFlags & 0x41) ? 0 : 1));
                         TEST_CHECK(o.Accesses == 1);
                     } else {
-                        uint64_t pc = 0;
-                        OK(uc_reg_read(uc,
-                                       m == 0   ? UC_X86_REG_IP
-                                       : m == 1 ? UC_X86_REG_EIP
-                                                : UC_X86_REG_RIP,
-                                       &pc));
-                        TEST_CHECK(pc == o.AccessPC);
+                        TEST_CHECK(read_pc(uc, modes[m]) == o.AccessPC);
                     }
                     OK(uc_close(uc));
                 }
@@ -310,7 +319,6 @@ static void hook_stopped_flags(void)
         uc_engine *uc;
         uc_hook hook;
         unsigned seen = 0;
-        int pc = modes[m] == UC_MODE_32 ? UC_X86_REG_EIP : UC_X86_REG_RIP;
         OK(uc_open(UC_ARCH_X86, modes[m], &uc));
         OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
         OK(uc_mem_write(uc, Code, bytes, sizeof(bytes)));
@@ -318,9 +326,9 @@ static void hook_stopped_flags(void)
                        Code + 3, Code + 3));
         for (unsigned i = 0; i < 128; ++i) {
             uint32_t flags, a, b;
-            uint64_t stopped = 0;
+            uint64_t stopped;
             OK(uc_emu_start(uc, Code, UINT64_MAX, 0, 0));
-            OK(uc_reg_read(uc, pc, &stopped));
+            stopped = read_pc(uc, modes[m]);
             OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &flags));
             OK(uc_reg_read(uc, UC_X86_REG_EAX, &a));
             OK(uc_reg_read(uc, UC_X86_REG_EBX, &b));
