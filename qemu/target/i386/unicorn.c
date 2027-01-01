@@ -1,4 +1,5 @@
 /* Unicorn Emulator Engine */
+/* Modified by NeverD contributors, 2027-01-01: register state transfers. */
 /* Modified by NeverD contributors, 2027-01-01: x87 tag words. */
 /* Modified by NeverD contributors, 2026-12-31: live x86 registers. */
 /* Modified by NeverD contributors, 2026-12-31: mixed-width GPR batches. */
@@ -452,6 +453,7 @@ QEMU_BUILD_BUG_ON(offsetof(CPUX86State, xmm_regs[15]) > UINT16_MAX);
 QEMU_BUILD_BUG_ON(offsetof(CPUX86State, segs[R_GS].base) > UINT16_MAX);
 QEMU_BUILD_BUG_ON(offsetof(CPUX86State, eip) > UINT16_MAX);
 QEMU_BUILD_BUG_ON(offsetof(CPUX86State, fpregs[7].d.low) > UINT16_MAX);
+QEMU_BUILD_BUG_ON(offsetof(CPUX86State, fpdp) > UINT16_MAX);
 #ifdef HOST_WORDS_BIGENDIAN
 #define GPR_PART(width, high) ((width) < 4 ? 8 - (width) - (high) : 0)
 #else
@@ -470,6 +472,13 @@ const X86LiveReg x86_live_regs[UC_X86_REG_ENDING] = {
 #undef GPR_PART
     [UC_X86_REG_FS_BASE] = {offsetof(CPUX86State, segs[R_FS].base), 8, 0},
     [UC_X86_REG_GS_BASE] = {offsetof(CPUX86State, segs[R_GS].base), 8, 0},
+    /* Last x87 instruction and operand. Only the saved offset, segment
+     * or opcode changes. FPSW and FPCW still use the state handlers. */
+    [UC_X86_REG_FIP] = {offsetof(CPUX86State, fpip), 8, 8},
+    [UC_X86_REG_FCS] = {offsetof(CPUX86State, fpcs), 2, 2},
+    [UC_X86_REG_FDP] = {offsetof(CPUX86State, fpdp), 8, 8},
+    [UC_X86_REG_FDS] = {offsetof(CPUX86State, fpds), 2, 2},
+    [UC_X86_REG_FOP] = {offsetof(CPUX86State, fpop), 2, 2},
     /* MMn names the physical significand even when x87 TOP is nonzero. */
 #define MM_SLOT(i)                                                            \
     [UC_X86_REG_MM0 + (i)] = {offsetof(CPUX86State, fpregs[i].d.low), 8, 8}
