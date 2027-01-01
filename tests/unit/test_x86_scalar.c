@@ -12,6 +12,7 @@
 /* Modified by NeverD contributors, 2026-12-31: countdown operands. */
 /* Modified by NeverD contributors, 2026-12-31: loop re-entry and short blocks. */
 /* Modified by NeverD contributors, 2026-12-31: increasing loop sums. */
+/* Modified by NeverD contributors, 2027-01-01: scalar operand decoding. */
 #include "test_x86_lanes.h"
 
 enum { Code = 0x1000, Page = 0x1000, Data = 0x4000, RegisterCount = 16 };
@@ -999,6 +1000,130 @@ static void test_preserve_arithmetic_flags(void)
         OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, i ? 3 : 0));
         TEST_CHECK(read_reg(uc, UC_X86_REG_RAX, true) == 0);
         TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) == 0x54);
+    }
+    OK(uc_close(uc));
+}
+
+/* REX.B selects R8. REX.R must not change the ModR/M opcode extension.
+ * Check the defined flags only, including those a rotate leaves alone. */
+static void test_shift_operands(void)
+{
+    static const struct {
+        uint8_t code[4];
+        unsigned size;
+        uint64_t result;
+        unsigned flags, mask;
+    } cases[] = {
+        /* ror r8,1 / shl r8d,1 / shr r8d,1 */
+        {{0x4d, 0xd1, 0xc8}, 3, UINT64_C(0xc0000000c0000001), 0xd5, 0x8d5},
+        {{0x45, 0xd1, 0xe0}, 3, 6, 0x805, 0x8c5},
+        {{0x45, 0xd1, 0xe8}, 3, 0x40000001, 0x801, 0x8c5},
+        /* sar r8,129 / rol r8,129 */
+        {{0x4d, 0xc1, 0xf8, 0x81},
+         4,
+         UINT64_C(0xc0000000c0000001),
+         0x81,
+         0x8c5},
+        {{0x4d, 0xc1, 0xc0, 0x81}, 4, UINT64_C(0x300000007), 0x8d5, 0x8d5},
+        /* A masked zero count preserves flags but clears the high dword. */
+        {{0x45, 0xc1, 0xe8, 0xa0}, 4, 0x80000003, 0x8d4, 0x8d5},
+        /* rcl r8d,1 consumes the clear carry flag. */
+        {{0x45, 0xd1, 0xd0}, 3, 6, 0x8d5, 0x8d5},
+    };
+    uc_engine *uc;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, 2 * Page, UC_PROT_ALL));
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        for (unsigned split = 0; split < cases[i].size; ++split) {
+            uint64_t pc = split ? Code + Page - split : Code;
+            OK(uc_mem_write(uc, pc, cases[i].code, cases[i].size));
+            for (unsigned step = 0; step < 2; ++step) {
+                write_reg(uc, UC_X86_REG_R8, UINT64_C(0x8000000180000003),
+                          true);
+                write_reg(uc, UC_X86_REG_RAX, 37, true);
+                write_reg(uc, UC_X86_REG_EFLAGS, 0x8d6, false);
+                OK(uc_emu_start(uc, pc, pc + cases[i].size, 0, step));
+                TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) ==
+                           pc + cases[i].size);
+                TEST_CHECK(read_reg(uc, UC_X86_REG_R8, true) ==
+                           cases[i].result);
+                TEST_CHECK(read_reg(uc, UC_X86_REG_RAX, true) == 37);
+                TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) &
+                            cases[i].mask) == cases[i].flags);
+            }
+        }
+    }
+    OK(uc_close(uc));
+}
+
+/* Both relative jumps skip breakpoints. Both signed multipliers have
+ * different source and destination registers, with a dword write last. */
+static void test_immediate_paths(void)
+{
+    /* imul r9,r10,-3 / jmp short +1 / int3 / jmp near +129 */
+    const uint8_t first[] = {0x4d, 0x6b, 0xca, 0xfd, 0xeb, 1,
+                             0xcc, 0xe9, 0x81, 0,    0,    0};
+    /* imul r10d,r9d,-291 */
+    const uint8_t last[] = {0x45, 0x69, 0xd1, 0xdd, 0xfe, 0xff, 0xff};
+    uint8_t gap[129];
+    const uint64_t target = Code + sizeof(first) + sizeof(gap);
+    const uint64_t stop[] = {target + sizeof(last), Code + 4, Code + 7, target,
+                             target + sizeof(last)};
+    uc_engine *uc;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, first, sizeof(first)));
+    memset(gap, 0xcc, sizeof(gap));
+    OK(uc_mem_write(uc, Code + sizeof(first), gap, sizeof(gap)));
+    OK(uc_mem_write(uc, target, last, sizeof(last)));
+    for (unsigned i = 0; i < sizeof(stop) / sizeof(stop[0]); ++i) {
+        write_reg(uc, UC_X86_REG_R9, 41, true);
+        write_reg(uc, UC_X86_REG_R10, UINT64_C(0x100000001), true);
+        OK(uc_emu_start(uc, Code, target + sizeof(last), 0, i));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == stop[i]);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_R9, true) ==
+                   UINT64_C(0xfffffffcfffffffd));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_R10, true) ==
+                   ((i == 0 || i == 4) ? 873 : UINT64_C(0x100000001)));
+        TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x801) == 0);
+    }
+    OK(uc_close(uc));
+}
+
+/* SIB index 4 names R12 with REX.X and no register without it. The
+ * no-base encoding must ignore REX.B even when R13 is nonzero. */
+static void test_index_operands(void)
+{
+    /* lea r9,[r13+r12*4-257] / lea r10,[r13-1] /
+     * lea r11,[r12*4+0x1235] / mov [rdi+r12*4-7],r9d */
+    const uint8_t code[] = {0x4f, 0x8d, 0x8c, 0xa5, 0xff, 0xfe, 0xff,
+                            0xff, 0x4d, 0x8d, 0x54, 0xa5, 0xff, 0x4f,
+                            0x8d, 0x1c, 0xa5, 0x35, 0x12, 0,    0,
+                            0x46, 0x89, 0x4c, 0xa7, 0xf9};
+    uint8_t bytes[6];
+    uc_engine *uc;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, 2 * Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+    for (unsigned split = 0; split <= 8; ++split) {
+        uint64_t pc = split ? Code + Page - split : Code;
+        OK(uc_mem_write(uc, pc, code, sizeof(code)));
+        memset(bytes, 0xcc, sizeof(bytes));
+        OK(uc_mem_write(uc, Data + 36, bytes, sizeof(bytes)));
+        write_reg(uc, UC_X86_REG_RSP, 3, true);
+        write_reg(uc, UC_X86_REG_R9, 0, true);
+        write_reg(uc, UC_X86_REG_R10, 0, true);
+        write_reg(uc, UC_X86_REG_R11, 0, true);
+        write_reg(uc, UC_X86_REG_R12, 11, true);
+        write_reg(uc, UC_X86_REG_R13, UINT64_C(0x100000100), true);
+        write_reg(uc, UC_X86_REG_RDI, Data, true);
+        OK(uc_emu_start(uc, pc, pc + sizeof(code), 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_R9, true) == UINT64_C(0x10000002b));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_R10, true) == UINT64_C(0x1000000ff));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_R11, true) == 0x1261);
+        OK(uc_mem_read(uc, Data + 36, bytes, sizeof(bytes)));
+        TEST_CHECK(bytes[0] == 0xcc && bytes[1] == 0x2b && bytes[2] == 0 &&
+                   bytes[3] == 0 && bytes[4] == 0 && bytes[5] == 0xcc);
     }
     OK(uc_close(uc));
 }
@@ -7576,6 +7701,9 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"lazy_zero", test_lazy_zero},
              {"extended_index", test_extended_index},
              {"preserve_arithmetic_flags", test_preserve_arithmetic_flags},
+             {"shift_operands", test_shift_operands},
+             {"immediate_paths", test_immediate_paths},
+             {"index_operands", test_index_operands},
              {"rotate_through_carry", test_rotate_through_carry},
              {"stepping_permissions", test_stepping_permissions},
              {"step_code_changes", test_step_code_changes},

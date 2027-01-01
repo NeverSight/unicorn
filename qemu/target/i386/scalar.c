@@ -8,6 +8,7 @@
 /* Modified by NeverD contributors, 2026-12-31: loop and short block entry. */
 /* Modified by NeverD contributors, 2026-12-31: independent register clears. */
 /* Modified by NeverD contributors, 2026-12-31: increasing loop counters. */
+/* Modified by NeverD contributors, 2027-01-01: common scalar forms. */
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "exec/exec-all.h"
@@ -27,6 +28,52 @@
 static const X86ScalarOp group1[] = {
     SC_ADD, SC_OR, SC_INVALID, SC_INVALID, SC_AND, SC_SUB, SC_XOR, SC_CMP,
 };
+
+/* The ModR/M opcode field selects the operation, ignoring REX.R.
+ * Rotates through carry and extension 6 stay with TCG. */
+static const uint8_t group2[8] = {
+    SC_ROL, SC_ROR, SC_INVALID, SC_INVALID,
+    SC_SHL, SC_SHR, SC_INVALID, SC_SAR,
+};
+
+/* Caller has checked that all the operand bytes are available. */
+static inline int decode_signed(const uint8_t *code, unsigned n, bool byte,
+                                X86ScalarInsn *insn)
+{
+    insn->immediate = true;
+    if (byte) {
+        insn->value = (int8_t)code[n];
+        return n + 1;
+    }
+    insn->value = (int32_t)ldl_le_p(code + n);
+    return n + 4;
+}
+
+static inline int decode_shift(const uint8_t *code, unsigned available,
+                               unsigned n, unsigned op, X86ScalarInsn *insn)
+{
+    insn->op = group2[insn->src & 7];
+    if (insn->op == SC_INVALID) {
+        return 0;
+    }
+    if (op == 0xc1) {
+        if (n == available) {
+            return -1;
+        }
+        return decode_signed(code, n, true, insn);
+    }
+    insn->value = 1;
+    return n;
+}
+
+static inline unsigned decode_sib(X86ScalarInsn *insn, unsigned sib,
+                                  unsigned rex)
+{
+    insn->index = ((sib >> 3) & 7) | ((rex & 2) << 2);
+    insn->indexed = insn->index != R_ESP;
+    insn->scale = sib >> 6;
+    return (sib & 7) | ((rex & 1) << 3);
+}
 
 static int decode_scalar(const uint8_t *code, unsigned available, bool code64,
                          X86ScalarInsn *insn, bool loop)
@@ -170,11 +217,7 @@ static int decode_scalar(const uint8_t *code, unsigned available, bool code64,
                 if (n == available) {
                     return -1;
                 }
-                unsigned sib = code[n++];
-                rm = (sib & 7) | ((rex & 1) << 3);
-                insn->index = ((sib >> 3) & 7) | ((rex & 2) << 2);
-                insn->indexed = insn->index != R_ESP;
-                insn->scale = sib >> 6;
+                rm = decode_sib(insn, code[n++], rex);
             }
             if (modrm < 0x40 && (rm & 7) == 5) {
                 return 0;
@@ -220,16 +263,8 @@ static int decode_scalar(const uint8_t *code, unsigned available, bool code64,
                 insn->op = SC_TEST;
                 break;
             case 0xc1:
-            case 0xd1: {
-                static const X86ScalarOp shifts[] = {
-                    SC_ROL, SC_ROR, SC_INVALID, SC_INVALID,
-                    SC_SHL, SC_SHR, SC_INVALID, SC_SAR,
-                };
-                insn->op = shifts[ext];
-                insn->value = 1;
-                bytes = op == 0xc1;
-                break;
-            }
+            case 0xd1:
+                return decode_shift(code, available, n, op, insn);
             case 0xff:
                 if (ext <= 1) {
                     insn->op = ext ? SC_DEC : SC_INC;
@@ -289,20 +324,16 @@ operand:
     return n + bytes;
 }
 
-/* The commonest forms, decoded in a function small enough to keep its
- * state in a few registers: MOV, LEA and the binary operations between
- * registers or with a memory operand of a base and a displacement, TEST
- * and CMP of registers, the arithmetic of a register and a constant, MOV
- * of a constant, and Jcc. Returns the length of the instruction, or zero
- * for any other form and for one that the bytes at hand may not hold,
- * which decode_scalar then takes. Where both decode an instruction they
- * decode it alike. */
+/* Decode common register and memory forms, immediate IMUL, shifts,
+ * rotates and direct branches with one initial length check. Return zero
+ * for other forms or if the available bytes might not suffice. The full
+ * decoder then distinguishes incomplete from unsupported instructions. */
 static inline int decode_common(const uint8_t *code, unsigned available,
                                 bool code64, X86ScalarInsn *insn)
 {
     unsigned n = 0, rex = 0, op, modrm, rm, reg;
 
-    /* The longest form here is REX, opcode, ModR/M and four more bytes. */
+    /* At most REX, opcode, ModR/M, SIB and four displacement bytes. */
     if (available < 8) {
         return 0;
     }
@@ -312,6 +343,10 @@ static inline int decode_common(const uint8_t *code, unsigned available,
         op = code[n++];
     }
     *insn = (X86ScalarInsn){ .wide = (rex & 8) != 0 };
+    /* The length check lets us peek without committing to a ModR/M byte. */
+    modrm = code[n];
+    rm = (modrm & 7) | ((rex & 1) << 3);
+    reg = ((modrm >> 3) & 7) | ((rex & 4) << 1);
     switch (op) {
     case 0x70: case 0x71: case 0x72: case 0x73:
     case 0x74: case 0x75: case 0x76: case 0x77:
@@ -319,9 +354,10 @@ static inline int decode_common(const uint8_t *code, unsigned available,
     case 0x7c: case 0x7d: case 0x7e: case 0x7f:
         insn->op = SC_JCC;
         insn->condition = op & X86_CONDITION_MASK;
-        insn->immediate = true;
-        insn->value = (int8_t)code[n];
-        return n + 1;
+        return decode_signed(code, n, true, insn);
+    case 0xeb: case 0xe9:
+        insn->op = SC_JMP;
+        return decode_signed(code, n, op == 0xeb, insn);
     case 0x0f:
         op = code[n++];
         if ((op & 0xf0) != 0x80) {
@@ -329,9 +365,7 @@ static inline int decode_common(const uint8_t *code, unsigned available,
         }
         insn->op = SC_JCC;
         insn->condition = op & X86_CONDITION_MASK;
-        insn->immediate = true;
-        insn->value = (int32_t)ldl_le_p(code + n);
-        return n + 4;
+        return decode_signed(code, n, false, insn);
     case 0xb8: case 0xb9: case 0xba: case 0xbb:
     case 0xbc: case 0xbd: case 0xbe: case 0xbf:
         if (insn->wide) {
@@ -339,77 +373,86 @@ static inline int decode_common(const uint8_t *code, unsigned available,
         }
         insn->op = SC_MOV;
         insn->dst = (op & 7) | ((rex & 1) << 3);
-        insn->immediate = true;
-        insn->value = (int32_t)ldl_le_p(code + n);
-        return n + 4;
+        return decode_signed(code, n, false, insn);
     case 0x01: case 0x03: case 0x09: case 0x0b:
     case 0x21: case 0x23: case 0x29: case 0x2b:
     case 0x31: case 0x33: case 0x39: case 0x3b:
-    case 0x81: case 0x83: case 0x85: case 0x89: case 0x8b: case 0x8d:
-        break;
-    default:
-        return 0;
-    }
-    modrm = code[n++];
-    rm = (modrm & 7) | ((rex & 1) << 3);
-    reg = ((modrm >> 3) & 7) | ((rex & 4) << 1);
-    if (modrm >= 0xc0) {
-        if (op == 0x81 || op == 0x83) {
-            insn->op = group1[(modrm >> 3) & 7];
-            if (insn->op == SC_INVALID) {
-                return 0;
-            }
-            insn->dst = rm;
-            insn->src = reg;
-            insn->immediate = true;
-            if (op == 0x83) {
-                insn->value = (int8_t)code[n];
-                return n + 1;
-            }
-            insn->value = (int32_t)ldl_le_p(code + n);
-            return n + 4;
+        if (modrm >= 0xc0) {
+            insn->op = group1[op >> 3];
+            goto registers;
         }
-        if (op == 0x8d) {
-            return 0;
-        }
-        insn->op = op == 0x85 ? SC_TEST : op >= 0x80 ? SC_MOV :
-                   group1[op >> 3];
-        if (op & 2) {
-            insn->dst = reg;
-            insn->src = rm;
-        } else {
-            insn->dst = rm;
-            insn->src = reg;
-        }
-        return n;
-    }
-    /* A memory operand: a base and a displacement, and no index. */
-    if ((modrm & 7) == 4 || (modrm < 0x40 && (modrm & 7) == 5) ||
-        op == 0x81 || op == 0x83 || op == 0x85) {
-        return 0;
-    }
-    if (op < 0x40) {
         if (group1[op >> 3] == SC_CMP) {
             return 0;
         }
         insn->op = op & 2 ? SC_ALU_LOAD : SC_ALU_STORE;
         insn->arithmetic = group1[op >> 3];
-    } else {
+        break;
+    case 0x89: case 0x8b: case 0x8d:
+        if (modrm >= 0xc0) {
+            if (op == 0x8d) {
+                return 0;
+            }
+            insn->op = SC_MOV;
+            goto registers;
+        }
         insn->op = op == 0x89 ? SC_STORE : op == 0x8d ? SC_LEA : SC_LOAD;
+        break;
+    case 0x85:
+        if (modrm < 0xc0) {
+            return 0;
+        }
+        insn->op = SC_TEST;
+        goto registers;
+    case 0x81: case 0x83:
+        if (modrm < 0xc0) {
+            return 0;
+        }
+        insn->op = group1[reg & 7];
+        if (insn->op == SC_INVALID) {
+            return 0;
+        }
+        insn->dst = rm;
+        insn->src = reg;
+        return decode_signed(code, n + 1, op == 0x83, insn);
+    case 0x69: case 0x6b:
+        if (modrm < 0xc0) {
+            return 0;
+        }
+        insn->op = SC_IMUL;
+        insn->dst = reg;
+        insn->src = rm;
+        return decode_signed(code, n + 1, op == 0x6b, insn);
+    case 0xc1: case 0xd1:
+        if (modrm < 0xc0) {
+            return 0;
+        }
+        insn->dst = rm;
+        insn->src = reg;
+        return decode_shift(code, available, n + 1, op, insn);
+    default:
+        return 0;
+    }
+    /* MOV, LEA or a supported arithmetic memory operand. */
+    ++n;
+    if ((modrm & 7) == 4) {
+        rm = decode_sib(insn, code[n++], rex);
     }
     insn->dst = reg;
     insn->src = rm;
-    if (modrm >= 0x80) {
-        insn->immediate = true;
-        insn->value = (int32_t)ldl_le_p(code + n);
-        return n + 4;
+    if (modrm < 0x40) {
+        return (rm & 7) == 5 ? 0 : n;
     }
-    if (modrm >= 0x40) {
-        insn->immediate = true;
-        insn->value = (int8_t)code[n];
-        return n + 1;
+    return decode_signed(code, n, modrm < 0x80, insn);
+
+registers:
+    if (op & 2) {
+        insn->dst = reg;
+        insn->src = rm;
+    } else {
+        insn->dst = rm;
+        insn->src = reg;
     }
-    return n;
+    return n + 1;
 }
 
 int x86_decode_scalar(const uint8_t *code, unsigned available, bool code64,
@@ -2814,10 +2857,6 @@ static int decode_loop_byte_op(const uint8_t *code, unsigned available,
         return end + 1;
     }
     if (op == 0xf6 || op == 0xfe || op == 0xc0 || op == 0xd0) {
-        static const uint8_t group2[8] = {
-            SC_ROL, SC_ROR, SC_INVALID, SC_INVALID,
-            SC_SHL, SC_SHR, SC_INVALID, SC_SAR,
-        };
         const unsigned digit = (code[n] >> 3) & 7;
         const bool shift = op == 0xc0 || op == 0xd0;
         unsigned kind;
