@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2027-01-01: physical x87 tags. */
 /* Modified by NeverD contributors, 2026-12-30: ZMM lane order. */
 /* Modified by NeverD contributors, 2026-12-29: mark stores with an exit check. */
 /*
@@ -3445,6 +3446,43 @@ static inline void cpu_set_fpuc(CPUX86State *env, uint16_t fpuc)
      }
      update_fp_status(env);
      x86_update_x87_exceptions(env);
+}
+
+/* The full tag word names physical x87 registers, independent of TOP.
+ * A normal finite value requires the explicit integer bit. */
+static inline uint16_t x86_fpu_tag_word(const CPUX86State *env)
+{
+    unsigned word = 0;
+    uint64_t empty;
+
+    memcpy(&empty, env->fptags, sizeof(empty));
+    if (empty == UINT64_C(0x0101010101010101)) {
+        return UINT16_MAX;
+    }
+    for (unsigned i = 0; i < 8; ++i) {
+        unsigned tag = 3; /* empty */
+
+        if (!env->fptags[i]) {
+            unsigned exp = env->fpregs[i].d.high & 0x7fff;
+            uint64_t mant = env->fpregs[i].d.low;
+
+            if ((exp | mant) == 0) {
+                tag = 1; /* zero */
+            } else {
+                tag = exp - 1 < 0x7ffe && (mant >> 63) ? 0 : 2;
+            }
+        }
+        word |= tag << (2 * i);
+    }
+    return word;
+}
+
+/* Only emptiness is stored. Classify nonempty values on read. */
+static inline void x86_set_fpu_tag_word(CPUX86State *env, uint16_t word)
+{
+    for (unsigned i = 0; i < 8; ++i) {
+        env->fptags[i] = ((word >> (2 * i)) & 3) == 3;
+    }
 }
 
 /* mem_helper.c */

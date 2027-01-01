@@ -13,6 +13,8 @@
 /* Modified by NeverD contributors, 2026-12-31: loop re-entry and short blocks. */
 /* Modified by NeverD contributors, 2026-12-31: increasing loop sums. */
 /* Modified by NeverD contributors, 2027-01-01: scalar operand decoding. */
+/* Modified by NeverD contributors, 2027-01-01: packed x86 register runs. */
+/* Modified by NeverD contributors, 2027-01-01: x87 metadata views. */
 #include "test_x86_lanes.h"
 
 enum { Code = 0x1000, Page = 0x1000, Data = 0x4000, RegisterCount = 16 };
@@ -1727,6 +1729,59 @@ static void test_fp_views(void)
     }
 }
 
+/* Cross-check live views against a saved context. Distinct values catch
+ * a pair of swapped offsets even if both live operations use that pair. */
+static void test_fp_metadata(void)
+{
+    const uc_mode modes[] = {UC_MODE_16, UC_MODE_32, UC_MODE_64};
+    const int ids[] = {UC_X86_REG_FIP, UC_X86_REG_FDP, UC_X86_REG_FCS,
+                       UC_X86_REG_FDS, UC_X86_REG_FOP};
+    enum { count = sizeof(ids) / sizeof(ids[0]) };
+    uint64_t ip = UINT64_C(0x0123456789abcdef);
+    uint64_t dp = UINT64_C(0xfedcba9876543210);
+    uint16_t cs = 0xc123, ds = 0xd456, opcode = 0xf789;
+    void *fields[count] = {&ip, &dp, &cs, &ds, &opcode};
+    const size_t sizes[count] = {sizeof(ip), sizeof(dp), sizeof(cs), sizeof(ds),
+                                 sizeof(opcode)};
+    uint8_t data[count][sizeof(ip) + 2];
+    void *out[count];
+
+    for (unsigned m = 0; m < 3; ++m) {
+        uc_engine *uc;
+        uc_context *ctx;
+
+        TEST_CASE_("%u-bit guest", 16u << m);
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_context_alloc(uc, &ctx));
+        memset(data, 0xa5, sizeof(data));
+        for (unsigned i = 0; i < count; ++i) {
+            out[i] = data[i] + 1;
+            memcpy(out[i], fields[i], sizes[i]);
+            OK(uc_reg_write(uc, ids[i], out[i]));
+        }
+        OK(uc_context_save(uc, ctx));
+        memset(data, 0xa5, sizeof(data));
+        OK(uc_context_reg_read_batch(ctx, ids, out, count));
+        for (unsigned i = 0; i < count; ++i) {
+            TEST_CHECK(!memcmp(out[i], fields[i], sizes[i]));
+            TEST_CHECK(data[i][0] == 0xa5 && data[i][sizes[i] + 1] == 0xa5);
+        }
+
+        void *changed[count] = {&dp, &ip, &opcode, &cs, &ds};
+        OK(uc_context_reg_write_batch(ctx, ids, changed, count));
+        OK(uc_context_restore(uc, ctx));
+        memset(data, 0xa5, sizeof(data));
+        for (unsigned i = 0; i < count; ++i) {
+            OK(uc_reg_read(uc, ids[i], out[i]));
+            TEST_CHECK(!memcmp(out[i], changed[i], sizes[i]));
+            TEST_CHECK(data[i][0] == 0xa5 && data[i][sizes[i] + 1] == 0xa5);
+        }
+        TEST_CASE(NULL);
+        OK(uc_context_free(ctx));
+        OK(uc_close(uc));
+    }
+}
+
 /* MMn is a view of physical FPn, even when ST0 refers to another slot. */
 static void test_mmx_views(void)
 {
@@ -1940,6 +1995,55 @@ static void test_batch_vector_ids(void)
         TEST_CHECK(!memcmp(out[i] + 1, fp[i - 1], sizeof(fp[0])));
         TEST_CHECK(out[i][0] == 0xa5 && out[i][11] == 0xa5);
     }
+    OK(uc_close(uc));
+}
+
+/* Mix unaligned vector and x87 buffers. Classify the last values even
+ * when a physical slot appears twice in the same batch. */
+static void test_batch_packed_runs(void)
+{
+    const int ids[] = {
+        UC_X86_REG_XMM15, UC_X86_REG_XMM0, UC_X86_REG_XMM15,
+        UC_X86_REG_FP7,   UC_X86_REG_FP0,  UC_X86_REG_FP7,
+        UC_X86_REG_XMM1,  UC_X86_REG_XMM0, UC_X86_REG_FPTAG,
+    };
+    const unsigned last[] = {2, 7, 2, 5, 4, 5, 6, 7};
+    const uint16_t live = 0x3ffc, tags = 0x3ffd;
+    const uint64_t mantissa = UINT64_C(0x8000000000000000);
+    const uint16_t exponent = 0x3fff;
+    const uint64_t seed[] = {7, 11, UINT64_MAX, UINT64_C(0x0102030405060708)};
+    enum { count = sizeof(ids) / sizeof(ids[0]) };
+    uint8_t input[count][18], expected[count][18], output[count][18];
+    uint64_t ymm[4];
+    void *src[count], *dst[count];
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_reg_write(uc, UC_X86_REG_YMM15, seed));
+    memset(output, 0xa5, sizeof(output));
+    memset(expected, 0xa5, sizeof(expected));
+    for (unsigned i = 0; i < count; ++i) {
+        for (unsigned j = 0; j < sizeof(input[i]); ++j) {
+            input[i][j] = 23 * i + j;
+        }
+        src[i] = input[i] + 1;
+        dst[i] = output[i] + 1;
+    }
+    /* FP0 is zero, FP7 is one and the other six slots are empty. */
+    memset(src[4], 0, 10);
+    memcpy(src[5], &mantissa, sizeof(mantissa));
+    memcpy((uint8_t *)src[5] + sizeof(mantissa), &exponent, sizeof(exponent));
+    memcpy(src[count - 1], &live, sizeof(live));
+    for (unsigned i = 0; i < count - 1; ++i) {
+        memcpy(expected[i] + 1, src[last[i]], i >= 3 && i <= 5 ? 10 : 16);
+    }
+    memcpy(expected[count - 1] + 1, &tags, sizeof(tags));
+    OK(uc_reg_write_batch(uc, ids, src, count));
+    OK(uc_reg_read_batch(uc, ids, dst, count));
+    TEST_CHECK(!memcmp(output, expected, sizeof(output)));
+    OK(uc_reg_read(uc, UC_X86_REG_YMM15, ymm));
+    TEST_CHECK(!memcmp(ymm, src[2], 16));
+    TEST_CHECK(ymm[2] == seed[2] && ymm[3] == seed[3]);
     OK(uc_close(uc));
 }
 
@@ -7716,11 +7820,13 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"vector_views", test_vector_views},
              {"packed_controls", test_packed_controls},
              {"fp_views", test_fp_views},
+             {"fp_metadata", test_fp_metadata},
              {"mmx_views", test_mmx_views},
              {"mmx_context", test_mmx_context},
              {"batch_fp_state", test_batch_fp_state},
              {"batch_qword_ids", test_batch_qword_ids},
              {"batch_vector_ids", test_batch_vector_ids},
+             {"batch_packed_runs", test_batch_packed_runs},
              {"batch_long_dwords", test_batch_long_dwords},
              {"batch_mixed_ids", test_batch_mixed_ids},
              {"batch_mixed_limits", test_batch_mixed_limits},
