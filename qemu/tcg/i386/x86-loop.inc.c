@@ -510,6 +510,9 @@ static void tcg_out_loop_account(TCGContext *s, const X86ScalarInsn *latch,
                offsetof(uc_engine, emu_counter));
 }
 
+/* Both emitters budget for byte displacements to every GPR. */
+QEMU_BUILD_BUG_ON(X86_STATE_ARRAY_OFFSET(regs, CPU_NB_REGS - 1) > INT8_MAX);
+
 #include "x86-link.inc.c"
 #include "x86-countdown.inc.c"
 

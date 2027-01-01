@@ -266,7 +266,6 @@ static void tcg_out_countdown_run(TCGContext *s, TranslationBlock *tb,
      * MOVABS, IMUL from memory, ADD, IMUL, ADD from memory and a store.
      * Reserve the rest for the guards, pass loop, sum, one doubled
      * register, flags and exit. The counter has its own store. */
-    QEMU_BUILD_BUG_ON(offsetof(CPUX86State, regs[CPU_NB_REGS - 1]) > INT8_MAX);
     QEMU_BUILD_BUG_ON(36 * (CPU_NB_REGS - 1) + 448 > TCG_HIGHWATER);
     tb->x86_loop_size = MAX(loop->extent, tb->size);
     tcg_out_loop_guard(s, tb, NULL, keep ? X86_LOOP_KEEP_CARRY : 0,

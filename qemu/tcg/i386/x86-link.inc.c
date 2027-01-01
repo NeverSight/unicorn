@@ -62,10 +62,6 @@ static bool tcg_out_register_link(TCGContext *s, TranslationBlock *tb)
         MaxOp = 10, MaxGpr = 4, MaxTail = 9 + 3 + 9 + 7 + 8 + 14 + 10 + 6,
         MaxSettle = 7 + 6 + 3 + 13 + 5
     };
-    /* MSVC C does not fold an array subscript inside offsetof here. */
-    QEMU_BUILD_BUG_ON(offsetof(CPUX86State, regs) +
-                      (CPU_NB_REGS - 1) * sizeof(((CPUX86State *)0)->regs[0]) >
-                      INT8_MAX);
     QEMU_BUILD_BUG_ON(CC_OP_CMPQ > INT8_MAX);
     QEMU_BUILD_BUG_ON(X86_LOOP_MAX_INSNS * MaxOp +
                       2 * ARRAY_SIZE(available) * MaxGpr + 192 > TCG_HIGHWATER);
